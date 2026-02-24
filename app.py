@@ -24,8 +24,26 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # Import pipeline components
 from core import DataIngestionPreprocessing, GMMFittingSelection
-from analysis import LabelMaterialisation, InterpretationForecasting
-from operations import SignalPublishingMonitoring, SchedulingReproducibility
+from analysis import LabelMaterialisation, InterpretationForecasting, apply_label_smoothing
+from operations import SchedulingReproducibility
+
+
+class NumpyJSONEncoder(json.JSONEncoder):
+    """Custom JSON encoder that handles numpy types."""
+    
+    def default(self, obj):
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        if isinstance(obj, (np.integer, np.int64, np.int32)):
+            return int(obj)
+        if isinstance(obj, (np.floating, np.float64, np.float32)):
+            return float(obj)
+        if isinstance(obj, np.bool_):
+            return bool(obj)
+        if pd.isna(obj):
+            return None
+        return super().default(obj)
+
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -33,7 +51,7 @@ logging.basicConfig(level=logging.INFO)
 # Page config
 st.set_page_config(
     page_title="Macro Regime Modelling",
-    page_icon="📊",
+    page_icon="MR",
     layout="wide"
 )
 
@@ -91,6 +109,8 @@ class MacroRegimePipelineApp:
             st.session_state.shap_values = None
         if 'feature_names' not in st.session_state:
             st.session_state.feature_names = None
+        if 'preprocessing_metadata' not in st.session_state:
+            st.session_state.preprocessing_metadata = None
     
     def setup_sidebar(self):
         """Setup sidebar with configuration options"""
@@ -101,22 +121,122 @@ class MacroRegimePipelineApp:
         
         # Primary data source (always FRED + market data)
         st.sidebar.info("The pipeline always fetches:\n• FRED macro data\n• Market OHLCV (SPY, ES, NQ, etc.)")
+
+        # Optional FRED series selection
+        available_fred = list(DataIngestionPreprocessing().fred_series.keys())
+        self.fred_selection_mode = st.sidebar.selectbox(
+            "FRED series filter",
+            ["All", "Include only selected", "Exclude selected"],
+            key="fred_selection_mode"
+        )
+        self.selected_fred_series = st.sidebar.multiselect(
+            "Select FRED series (optional)",
+            options=available_fred,
+            default=[],
+            help="Leave empty to keep all series.",
+            key="selected_fred_series"
+        )
         
         # Optional user CSV
-        self.use_user_csv = st.sidebar.checkbox("Add custom CSV data")
+        self.use_user_csv = st.sidebar.checkbox("Add custom CSV data", key="use_user_csv")
         self.csv_file = None
         if self.use_user_csv:
             self.csv_file = st.sidebar.file_uploader(
                 "Upload additional CSV",
                 type=['csv'],
-                help="CSV will be merged with FRED and market data"
+                help="CSV will be merged with FRED and market data",
+                key="csv_file_uploader"
             )
         
         # Demo mode
         self.use_demo_data = st.sidebar.checkbox(
             "Use demo data",
-            help="Use simulated data if FRED/market data unavailable"
+            help="Use simulated data if FRED/market data unavailable",
+            key="use_demo_data"
         )
+        
+        # Preprocessing options
+        st.sidebar.header("Preprocessing")
+        
+        # NaN handling strategy
+        self.nan_strategy = st.sidebar.selectbox(
+            "NaN handling strategy",
+            ["auto", "ffill_median", "zero", "drop_rows"],
+            index=0,
+            help="auto/ffill_median: Forward fill then median imputation. "
+                 "zero: Fill with 0. drop_rows: Remove rows with NaN.",
+            key="nan_strategy"
+        )
+        
+        # Feature screening
+        self.use_feature_screening = st.sidebar.checkbox(
+            "Apply feature screening",
+            value=False,
+            help="Filter features based on statistical criteria",
+            key="use_feature_screening"
+        )
+        
+        if self.use_feature_screening:
+            with st.sidebar.expander("Screening Options"):
+                self.screening_methods = st.multiselect(
+                    "Screening methods",
+                    ["nan_ratio", "variance", "stationarity", "correlation_pruning", "near_constant"],
+                    default=["nan_ratio", "variance", "correlation_pruning"],
+                    help="Select which screening criteria to apply",
+                    key="screening_methods"
+                )
+                self.screening_max_nan_ratio = st.slider(
+                    "Max NaN ratio",
+                    min_value=0.0,
+                    max_value=1.0,
+                    value=0.3,
+                    step=0.05,
+                    help="Drop features with NaN ratio above this threshold",
+                    key="screening_max_nan_ratio"
+                )
+                self.screening_min_variance = st.number_input(
+                    "Min variance",
+                    min_value=0.0,
+                    value=0.001,
+                    step=0.001,
+                    format="%.4f",
+                    help="Drop features with variance below this threshold",
+                    key="screening_min_variance"
+                )
+                self.screening_corr_threshold = st.slider(
+                    "Correlation threshold",
+                    min_value=0.5,
+                    max_value=1.0,
+                    value=0.9,
+                    step=0.05,
+                    help="Drop highly correlated features (|r| > threshold)",
+                    key="screening_corr_threshold"
+                )
+                self.screening_stationarity_pvalue = st.slider(
+                    "ADF p-value threshold",
+                    min_value=0.01,
+                    max_value=0.10,
+                    value=0.05,
+                    step=0.01,
+                    help="Keep features with ADF p-value below threshold",
+                    key="screening_stationarity_pvalue"
+                )
+                self.screening_min_unique_ratio = st.slider(
+                    "Min unique ratio",
+                    min_value=0.0,
+                    max_value=0.1,
+                    value=0.01,
+                    step=0.005,
+                    help="Drop near-constant features",
+                    key="screening_min_unique_ratio"
+                )
+        else:
+            self.screening_methods = None
+            self.screening_max_nan_ratio = 0.3
+            self.screening_min_variance = 0.001
+            self.screening_corr_threshold = 0.9
+            self.screening_stationarity_pvalue = 0.05
+            self.screening_min_unique_ratio = 0.01
         
         # Date range selection
         st.sidebar.header("Date Range")
@@ -127,7 +247,8 @@ class MacroRegimePipelineApp:
                 "Start date",
                 value=date(2014, 1, 1),
                 min_value=date(2000, 1, 1),
-                max_value=date.today()
+                max_value=date.today(),
+                key="window_start"
             )
         
         with col2:
@@ -135,45 +256,226 @@ class MacroRegimePipelineApp:
                 "End date",
                 value=date(2024, 1, 1),
                 min_value=self.window_start,
-                max_value=date.today()
+                max_value=date.today(),
+                key="window_end"
             )
         
         # K-selection parameters
         st.sidebar.header("Regime Detection")
-        self.k_min = st.sidebar.slider("Minimum k", 1, 10, 1)
-        self.k_max = st.sidebar.slider("Maximum k", self.k_min, 20, 10)
+        self.k_min = st.sidebar.slider("Minimum k", 1, 10, 1, key="k_min")
+        self.k_max = st.sidebar.slider("Maximum k", self.k_min, 20, 10, key="k_max")
         
-        self.force_k = st.sidebar.checkbox("Force specific k")
+        self.force_k = st.sidebar.checkbox("Force specific k", key="force_k")
         if self.force_k:
             self.forced_k_value = st.sidebar.slider(
                 "Select k value",
                 self.k_min,
                 self.k_max,
-                (self.k_min + self.k_max) // 2
+                (self.k_min + self.k_max) // 2,
+                key="forced_k_value"
             )
         else:
             self.forced_k_value = None
+
+        # Label smoothing options
+        st.sidebar.header("Label Smoothing")
+        self.smoothing_method = st.sidebar.selectbox(
+            "Smoothing method",
+            ["None", "Minimum duration", "Sticky Viterbi"],
+            key="smoothing_method"
+        )
+        if self.smoothing_method == "Minimum duration":
+            self.min_duration = st.sidebar.number_input(
+                "Minimum run length (days)",
+                min_value=1,
+                value=5,
+                step=1,
+                key="min_duration"
+            )
+            self.sticky_strength = None
+        elif self.smoothing_method == "Sticky Viterbi":
+            self.sticky_strength = st.sidebar.slider(
+                "Sticky strength",
+                min_value=0.50,
+                max_value=0.99,
+                value=0.90,
+                step=0.01,
+                key="sticky_strength"
+            )
+            self.min_duration = None
+        else:
+            self.min_duration = None
+            self.sticky_strength = None
+
+        self.use_smoothed_for_interpretation = st.sidebar.checkbox(
+            "Use smoothed labels for interpretation",
+            value=self.smoothing_method != "None",
+            key="use_smoothed_for_interpretation"
+        )
+
+        # Pipeline steps
+        st.sidebar.header("Pipeline Steps")
+        self.run_interpretation = st.sidebar.checkbox(
+            "Run interpretation (LightGBM/SHAP)",
+            value=True,
+            key="run_interpretation"
+        )
+        self.run_forecast = st.sidebar.checkbox(
+            "Run forecasting (Markov chain)",
+            value=True,
+            key="run_forecast"
+        )
         
         # Advanced options
-        with st.sidebar.expander("🔧 Advanced Options"):
-            self.skip_monitoring = st.checkbox("Skip health monitoring")
-            self.dry_run = st.checkbox("Dry run (no signal publication)")
-            self.random_seed = st.number_input("Random seed", value=42)
-            self.bootstrap_samples = st.number_input("Bootstrap samples", value=500, min_value=100)
-            self.ari_threshold = st.number_input("ARI threshold", value=0.85, min_value=0.5, max_value=1.0)
+        with st.sidebar.expander("Advanced Options"):
+            self.random_seed = st.number_input("Random seed", value=42, key="random_seed")
+            self.bootstrap_samples = st.number_input("Bootstrap samples", value=500, min_value=100, key="bootstrap_samples")
+            self.ari_threshold = st.number_input("ARI threshold", value=0.60, min_value=0.3, max_value=1.0, key="ari_threshold")
+            st.markdown("Dimensionality reduction")
+            self.use_pca = st.checkbox("Apply PCA before GMM", value=False, key="use_pca")
+            if self.use_pca:
+                self.pca_component_selection = st.selectbox(
+                    "PCA component selection",
+                    ["variance_threshold", "cv_stability", "icl"],
+                    key="pca_component_selection"
+                )
+                min_components = st.number_input(
+                    "PCA min components",
+                    min_value=1,
+                    value=2,
+                    step=1,
+                    key="pca_min_components"
+                )
+                max_components = st.number_input(
+                    "PCA max components (0 = no cap)",
+                    min_value=0,
+                    value=0,
+                    step=1,
+                    key="pca_max_components"
+                )
+                self.pca_min_components = int(min_components)
+                self.pca_max_components = None if max_components == 0 else int(max_components)
+
+                if self.pca_component_selection == "variance_threshold":
+                    self.pca_variance_threshold = st.slider(
+                        "PCA variance threshold",
+                        min_value=0.80,
+                        max_value=0.99,
+                        value=0.95,
+                        step=0.01,
+                        key="pca_variance_threshold"
+                    )
+                    self.pca_cv_splits = 3
+                    self.pca_cv_n_init = 10
+                    self.pca_cv_max_iter = 300
+                    self.pca_icl_n_init = 10
+                    self.pca_icl_max_iter = 500
+                elif self.pca_component_selection == "cv_stability":
+                    self.pca_variance_threshold = 0.95
+                    self.pca_cv_splits = st.number_input(
+                        "PCA CV splits",
+                        min_value=2,
+                        value=3,
+                        step=1,
+                        key="pca_cv_splits"
+                    )
+                    self.pca_cv_n_init = st.number_input(
+                        "PCA CV GMM n_init",
+                        min_value=1,
+                        value=10,
+                        step=1,
+                        key="pca_cv_n_init"
+                    )
+                    self.pca_cv_max_iter = st.number_input(
+                        "PCA CV GMM max_iter",
+                        min_value=50,
+                        value=300,
+                        step=50,
+                        key="pca_cv_max_iter"
+                    )
+                    self.pca_icl_n_init = 10
+                    self.pca_icl_max_iter = 500
+                else:
+                    self.pca_variance_threshold = 0.95
+                    self.pca_cv_splits = 3
+                    self.pca_cv_n_init = 10
+                    self.pca_cv_max_iter = 300
+                    self.pca_icl_n_init = st.number_input(
+                        "PCA ICL GMM n_init",
+                        min_value=1,
+                        value=10,
+                        step=1,
+                        key="pca_icl_n_init"
+                    )
+                    self.pca_icl_max_iter = st.number_input(
+                        "PCA ICL GMM max_iter",
+                        min_value=50,
+                        value=500,
+                        step=50,
+                        key="pca_icl_max_iter"
+                    )
+            else:
+                self.pca_variance_threshold = 0.95
+                self.pca_max_components = None
+                self.pca_min_components = 2
+                self.pca_component_selection = "variance_threshold"
+                self.pca_cv_splits = 3
+                self.pca_cv_n_init = 10
+                self.pca_cv_max_iter = 300
+                self.pca_icl_n_init = 10
+                self.pca_icl_max_iter = 500
+            st.markdown("Regime stability constraints")
+            enforce_flip = st.checkbox("Enforce max flip rate", value=False, key="enforce_flip")
+            if enforce_flip:
+                self.max_flip_rate = st.number_input(
+                    "Max flip rate",
+                    value=0.05,
+                    min_value=0.0,
+                    max_value=1.0,
+                    step=0.01,
+                    key="max_flip_rate"
+                )
+            else:
+                self.max_flip_rate = None
+
+            enforce_median_run = st.checkbox("Enforce min median run length", value=False, key="enforce_median_run")
+            if enforce_median_run:
+                self.min_median_run_length = st.number_input(
+                    "Min median run length",
+                    value=5.0,
+                    min_value=1.0,
+                    step=1.0,
+                    key="min_median_run_length"
+                )
+            else:
+                self.min_median_run_length = None
+
+            enforce_min_share = st.checkbox("Enforce min regime share", value=False, key="enforce_min_share")
+            if enforce_min_share:
+                self.min_regime_share = st.number_input(
+                    "Min regime share",
+                    value=0.05,
+                    min_value=0.0,
+                    max_value=0.5,
+                    step=0.01,
+                    key="min_regime_share"
+                )
+            else:
+                self.min_regime_share = None
         
         # FRED key
-        with st.sidebar.expander("🔑 API Configuration"):
-            fred_key = st.text_input("FRED API Key (optional)", type="password")
+        with st.sidebar.expander("API Configuration"):
+            fred_key = st.text_input("FRED API Key (optional)", type="password", key="fred_api_key")
             if fred_key:
                 os.environ['FRED_API_KEY'] = fred_key
         
         # Run button
         st.sidebar.divider()
         self.run_pipeline = st.sidebar.button(
-            "🚀 Run Pipeline",
+            "Run Pipeline",
             type="primary",
-            use_container_width=True
+            use_container_width=True,
+            key="run_pipeline_button"
         )
     
     def run_pipeline_execution(self):
@@ -200,16 +502,27 @@ class MacroRegimePipelineApp:
                     f.write(self.csv_file.getbuffer())
             
             # Ingest and preprocess data
-            raw_data, processed_tensor = data_processor.ingest_and_preprocess(
+            raw_data, processed_tensor, preprocessing_metadata = data_processor.ingest_and_preprocess(
                 self.window_start.isoformat(),
                 self.window_end.isoformat(),
                 user_csv_path=csv_path,
-                use_demo_data=self.use_demo_data
+                use_demo_data=self.use_demo_data,
+                selected_fred_series=self.selected_fred_series if self.selected_fred_series else None,
+                fred_selection_mode=self.fred_selection_mode,
+                nan_strategy=self.nan_strategy,
+                use_feature_screening=self.use_feature_screening,
+                screening_methods=self.screening_methods,
+                screening_min_variance=self.screening_min_variance,
+                screening_max_nan_ratio=self.screening_max_nan_ratio,
+                screening_corr_threshold=self.screening_corr_threshold,
+                screening_stationarity_pvalue=self.screening_stationarity_pvalue,
+                screening_min_unique_ratio=self.screening_min_unique_ratio
             )
             
             st.session_state.raw_data = raw_data
             st.session_state.processed_tensor = processed_tensor
             st.session_state.feature_names = data_processor.feature_names
+            st.session_state.preprocessing_metadata = preprocessing_metadata
             
             progress_bar.progress(20)
             
@@ -224,6 +537,19 @@ class MacroRegimePipelineApp:
             )
             gmm_selector.bootstrap_samples = self.bootstrap_samples
             gmm_selector.ari_threshold = self.ari_threshold
+            gmm_selector.max_flip_rate = self.max_flip_rate
+            gmm_selector.min_median_run_length = self.min_median_run_length
+            gmm_selector.min_regime_share = self.min_regime_share
+            gmm_selector.use_pca = self.use_pca
+            gmm_selector.pca_variance_threshold = self.pca_variance_threshold
+            gmm_selector.pca_max_components = self.pca_max_components
+            gmm_selector.pca_min_components = self.pca_min_components
+            gmm_selector.pca_component_selection = self.pca_component_selection
+            gmm_selector.pca_cv_splits = self.pca_cv_splits
+            gmm_selector.pca_cv_n_init = self.pca_cv_n_init
+            gmm_selector.pca_cv_max_iter = self.pca_cv_max_iter
+            gmm_selector.pca_icl_n_init = self.pca_icl_n_init
+            gmm_selector.pca_icl_max_iter = self.pca_icl_max_iter
             
             with status_container:
                 st.info(f"Fitting GMMs for k={self.k_min} to k={self.k_max}...")
@@ -246,102 +572,116 @@ class MacroRegimePipelineApp:
             label_manager = LabelMaterialisation()
             
             with status_container:
-                st.info("Materialising regime labels...")
+                st.info("Computing regime labels...")
             
-            selected_labels = candidates[k_star].labels
+            raw_labels = candidates[k_star].labels
+            selected_labels = raw_labels
+            smoothing_metadata = None
+            if self.smoothing_method != "None":
+                selected_labels, smoothing_metadata = apply_label_smoothing(
+                    raw_labels,
+                    posterior_probs,
+                    self.smoothing_method,
+                    min_duration=self.min_duration or 5,
+                    sticky_strength=self.sticky_strength or 0.90
+                )
             dates = raw_data['date'] if 'date' in raw_data.columns else pd.date_range(
                 start=self.window_start,
                 end=self.window_end,
                 periods=len(selected_labels)
             )
             
-            labels_hash, event_type, change_metadata = label_manager.materialise_and_detect_change(
+            labels_hash, event_type, change_metadata, selected_labels, posterior_probs, raw_labels = (
+                label_manager.materialise_and_detect_change(
                 selected_labels,
                 posterior_probs,
                 dates,
                 selection_metadata,
                 self.window_end.isoformat(),
-                self.window_start.isoformat()
+                self.window_start.isoformat(),
+                raw_labels=raw_labels,
+                smoothing_metadata=smoothing_metadata
+                )
             )
             
-            st.session_state.regime_labels = pd.DataFrame({
+            regime_df = {
                 'date': dates,
                 'regime': selected_labels
-            })
+            }
+            if smoothing_metadata and smoothing_metadata.get('method') != 'None':
+                regime_df['regime_raw'] = raw_labels
+            st.session_state.regime_labels = pd.DataFrame(regime_df)
             
             progress_bar.progress(60)
             
             with status_container:
-                st.info(f"📊 Event type: {event_type} - {change_metadata['reason']}")
+                st.info(f"Event type: {event_type} - {change_metadata['reason']}")
             
             # Step 7-8: Interpretation and forecasting
-            interpreter = InterpretationForecasting()
-            
-            with status_container:
-                st.info("🧠 Training interpretation (LightGBM + SHAP) and forecast (LSTM) models...")
-            
-            interpretation_results, forecast_results = interpreter.train_interpretation_and_forecast(
-                processed_tensor,
-                selected_labels,
-                dates,
-                data_processor.feature_names,
-                event_type,
-                self.window_end.isoformat(),
-                labels_hash
-            )
-            
-            progress_bar.progress(80)
-            
-            # Generate forecasts
-            with status_container:
-                st.info("🔮 Generating regime forecasts...")
-            
-            regime_forecast = interpreter.predict_regime_forecast(processed_tensor)
-            transition_matrix = interpreter.predict_transition_matrix(processed_tensor)
-            
-            # Step 9-10: Signal publication and monitoring
-            publisher = SignalPublishingMonitoring(
-                message_bus_connection=None,
-                pagerduty_key=None if self.dry_run else os.getenv('PAGERDUTY_KEY')
-            )
-            
-            with status_container:
-                st.info("📡 Publishing signals and checking health...")
-            
-            # Prepare metrics
+            interpretation_results = {'skipped': True}
+            forecast_results = {'skipped': True, 'final_metrics': {'portfolio_sharpe': float('nan')}}
+            regime_forecast = None
+            transition_matrix = None
+
+            if self.run_interpretation or self.run_forecast:
+                interpreter = InterpretationForecasting()
+                step_names = []
+                if self.run_interpretation:
+                    step_names.append("interpretation (LightGBM/SHAP)")
+                if self.run_forecast:
+                    step_names.append("forecast (Markov chain)")
+
+                with status_container:
+                    st.info(f"Training {' and '.join(step_names)} models...")
+
+                interpretation_labels = selected_labels if self.use_smoothed_for_interpretation else raw_labels
+                interpretation_results, forecast_results = interpreter.train_interpretation_and_forecast(
+                    processed_tensor,
+                    interpretation_labels,
+                    dates,
+                    data_processor.feature_names,
+                    event_type,
+                    self.window_end.isoformat(),
+                    labels_hash,
+                    raw_data=raw_data,
+                    forecast_labels=selected_labels,
+                    run_interpretation=self.run_interpretation,
+                    run_forecast=self.run_forecast
+                )
+
+                progress_bar.progress(80)
+
+                if self.run_forecast:
+                    with status_container:
+                        st.info("Generating regime forecasts...")
+
+                    regime_forecast = interpreter.predict_regime_forecast(
+                        labels=selected_labels, horizon=30
+                    )
+                    transition_matrix = interpreter.predict_transition_matrix(horizon=30)
+
+            progress_bar.progress(100)
+
+            # Compile metrics
+            interpretation_f1 = float('nan')
+            if not interpretation_results.get('skipped'):
+                interpretation_f1 = interpretation_results.get(
+                    'mean_f1',
+                    interpretation_results.get('validation_f1', float('nan'))
+                )
+
+            forecast_sharpe = float('nan')
+            if not forecast_results.get('skipped'):
+                forecast_sharpe = forecast_results.get('final_metrics', {}).get(
+                    'portfolio_sharpe', float('nan')
+                )
+
             metrics = {
                 'bootstrap_ari': selection_metadata['bootstrap_mean_ari'],
-                'interpretation_f1': interpretation_results.get('mean_f1', 
-                                                              interpretation_results.get('validation_f1', 0.7)),
-                'forecast_sharpe': forecast_results['final_metrics']['portfolio_sharpe']
+                'interpretation_f1': interpretation_f1,
+                'forecast_sharpe': forecast_sharpe
             }
-            
-            # Model versions
-            model_versions = {
-                'gmm': f"gmm_k{k_star}_{self.window_end}",
-                'interpretation': f"lgb_{self.window_end}",
-                'forecast': f"lstm_{self.window_end}"
-            }
-            
-            if not self.skip_monitoring:
-                pub_results = publisher.publish_and_monitor(
-                    int(selected_labels[-1]),
-                    posterior_probs[-1],
-                    transition_matrix,
-                    interpretation_results.get('top_10_features', []),
-                    model_versions,
-                    self.window_end.isoformat(),
-                    metrics
-                )
-            else:
-                pub_results = {
-                    'health_breaches': {},
-                    'publication_allowed': True,
-                    'publication_success': True
-                }
-            
-            progress_bar.progress(100)
-            
+
             # Compile comprehensive results
             results = {
                 'execution_time': datetime.now().isoformat(),
@@ -359,14 +699,15 @@ class MacroRegimePipelineApp:
                     'change_reason': change_metadata['reason'],
                     'latest_regime': int(selected_labels[-1]),
                     'regime_confidence': float(np.max(posterior_probs[-1])),
-                    'selection_metadata': selection_metadata
+                    'selection_metadata': selection_metadata,
+                    'smoothing': smoothing_metadata or {'method': 'None'},
+                    'interpretation_uses_smoothed': self.use_smoothed_for_interpretation
                 },
                 'model_performance': metrics,
-                'health_status': pub_results,
                 'interpretation': interpretation_results,
                 'forecast': forecast_results,
                 'regime_forecast': regime_forecast,
-                'transition_matrix': transition_matrix.tolist(),
+                'transition_matrix': transition_matrix.tolist() if transition_matrix is not None else None,
                 'candidates': {k: {
                     'bic': c.bic,
                     'icl': c.icl,
@@ -381,7 +722,7 @@ class MacroRegimePipelineApp:
             st.session_state.pipeline_results = results
             
             with status_container:
-                st.success("Pipeline execution completed successfully!")
+                st.success("Pipeline execution completed.")
             
             # Clean up temp files
             if csv_path and os.path.exists(csv_path):
@@ -392,20 +733,20 @@ class MacroRegimePipelineApp:
         except Exception as e:
             with status_container:
                 st.error(f"Pipeline execution failed: {str(e)}")
-                with st.expander("🔍 Error Details"):
+                with st.expander("Error Details"):
                     st.code(traceback.format_exc())
             return False
     
     def display_results(self):
         """Display comprehensive pipeline results"""
         if st.session_state.pipeline_results is None:
-            st.info("👈 Configure pipeline settings and click 'Run Pipeline' to begin")
+            st.info("Configure pipeline settings and click 'Run Pipeline' to begin")
             return
         
         results = st.session_state.pipeline_results
         
         # Results header
-        st.title("📊 Macro Regime Analysis Results")
+        st.title("Macro Regime Analysis Results")
         
         # Key metrics summary
         col1, col2, col3, col4, col5 = st.columns(5)
@@ -428,36 +769,45 @@ class MacroRegimePipelineApp:
         
         with col3:
             ari = results['model_performance']['bootstrap_ari']
+            ari_status = "Stable" if ari >= 0.85 else "Unstable"
             st.metric(
                 "Bootstrap ARI",
                 f"{ari:.3f}",
-                "✓ Stable" if ari >= 0.85 else "⚠️ Unstable"
+                ari_status
             )
         
         with col4:
             f1 = results['model_performance']['interpretation_f1']
-            st.metric(
-                "Interpretation F1",
-                f"{f1:.3f}",
-                "✓" if f1 >= 0.55 else "⚠️"
-            )
+            if np.isnan(f1):
+                st.metric("Interpretation F1", "n/a", "Skipped")
+            else:
+                f1_status = "OK" if f1 >= 0.55 else "Below target"
+                st.metric(
+                    "Interpretation F1",
+                    f"{f1:.3f}",
+                    f1_status
+                )
         
         with col5:
             sharpe = results['model_performance']['forecast_sharpe']
-            st.metric(
-                "Forecast Sharpe",
-                f"{sharpe:.2f}",
-                "✓" if sharpe > 0 else "⚠️"
-            )
+            if np.isnan(sharpe):
+                st.metric("Forecast Sharpe", "n/a", "Skipped")
+            else:
+                sharpe_status = "Positive" if sharpe > 0 else "Non-positive"
+                st.metric(
+                    "Forecast Sharpe",
+                    f"{sharpe:.2f}",
+                    sharpe_status
+                )
         
         # Create tabs for different views
         tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-            "📈 Regime Timeline",
-            "🎯 Model Selection",
-            "🧠 Feature Importance",
-            "🔮 Regime Forecasts",
-            "📊 Data Explorer",
-            "💾 Export Results"
+            "Regime Timeline",
+            "Model Selection",
+            "Feature Importance",
+            "Regime Forecasts",
+            "Data Explorer",
+            "Export Results"
         ])
         
         with tab1:
@@ -477,6 +827,37 @@ class MacroRegimePipelineApp:
         
         with tab6:
             self.display_export_options()
+
+    def _build_regime_names(self, df: pd.DataFrame) -> Dict[int, str]:
+        """Derive regime names from SPY return statistics when available."""
+        return_col = None
+        for col in df.columns:
+            if 'spy_returns' in col.lower():
+                return_col = col
+                break
+
+        regimes = sorted(df['regime'].unique())
+        if return_col is None:
+            return {int(r): f"Regime {int(r)}" for r in regimes}
+
+        stats = df.groupby('regime')[return_col].agg(['mean', 'std'])
+        ordered = stats.sort_values('mean')
+
+        if len(ordered) == 3:
+            labels = ["Low return", "Neutral", "High return"]
+            names = {}
+            for (regime, row), label in zip(ordered.iterrows(), labels):
+                names[int(regime)] = (
+                    f"{label} (mean={row['mean']:.4f}, vol={row['std']:.4f})"
+                )
+            return names
+
+        names = {}
+        for regime, row in stats.iterrows():
+            names[int(regime)] = (
+                f"Regime {int(regime)} (mean={row['mean']:.4f}, vol={row['std']:.4f})"
+            )
+        return names
     
     def display_regime_timeline(self):
         """Display comprehensive regime timeline"""
@@ -510,10 +891,10 @@ class MacroRegimePipelineApp:
         n_regimes = df['regime'].nunique()
         colors = px.colors.qualitative.Set3[:n_regimes]
         regime_colors = {r: colors[i] for i, r in enumerate(sorted(df['regime'].unique()))}
-        regime_names = {0: "Normal", 1: "Bull", 2: "Bear"} if n_regimes == 3 else {i: f"Regime {i}" for i in range(n_regimes)}
+        regime_names = self._build_regime_names(df)
         
         # Build feature selection safely
-        feature_options = [col for col in df.columns if col not in ["date", "regime"]]
+        feature_options = [col for col in df.columns if col not in ["date", "regime", "regime_raw"]]
         preferred_defaults = ["spy_close", "vix_close", "fred_unemployment"]
         safe_defaults = [d for d in preferred_defaults if d in feature_options]
         
@@ -524,9 +905,10 @@ class MacroRegimePipelineApp:
             "Select features to display",
             feature_options,
             default=safe_defaults,
+            key="timeline_feature_selector"
         )
         
-        normalize = st.checkbox("Normalize features", value=True)
+        normalize = st.checkbox("Normalize features", value=True, key="timeline_normalize")
         
         # Add regime shading without annotations to avoid the timestamp bug
         for regime in sorted(df['regime'].unique()):
@@ -835,11 +1217,21 @@ class MacroRegimePipelineApp:
             """)
         
         with col2:
+            diagnostics = results['regime_detection']['selection_metadata'].get('regime_diagnostics', {})
+            diag_lines = ""
+            if diagnostics:
+                diag_lines = f"""
+            **Regime Diagnostics**:
+            - Flip rate: {diagnostics.get('flip_rate', float('nan')):.3f}
+            - Median run: {diagnostics.get('median_run_length', float('nan')):.2f}
+            - Min share: {diagnostics.get('min_regime_share', float('nan')):.3f}
+                """
             st.info(f"""
             **Bootstrap Validation**:
             - Mean ARI: {results['regime_detection']['selection_metadata']['bootstrap_mean_ari']:.3f}
             - Std ARI: {results['regime_detection']['selection_metadata']['bootstrap_std_ari']:.3f}
             - Samples: {results['regime_detection']['selection_metadata']['bootstrap_samples']}
+            {diag_lines}
             """)
         
         with col3:
@@ -848,7 +1240,7 @@ class MacroRegimePipelineApp:
             for k, cand in candidates.items():
                 convergence_data.append({
                     'k': k,
-                    'Converged': '✓' if cand['converged'] else '✗',
+                    'Converged': 'Yes' if cand['converged'] else 'No',
                     'Iterations': cand['n_iter']
                 })
             
@@ -859,9 +1251,12 @@ class MacroRegimePipelineApp:
     
     def display_feature_importance(self):
         """Display SHAP-based feature importance"""
-        st.header("🧠 Feature Importance Analysis (SHAP)")
+        st.header("Feature Importance Analysis (SHAP)")
         
         results = st.session_state.pipeline_results
+        if results['interpretation'].get('skipped'):
+            st.info("Interpretation step was skipped.")
+            return
         
         if 'top_10_features' not in results['interpretation']:
             st.warning("No feature importance data available")
@@ -932,7 +1327,7 @@ class MacroRegimePipelineApp:
             )
         
         # Feature categories breakdown
-        st.subheader("📊 Feature Categories")
+        st.subheader("Feature Categories")
         
         feature_categories = {
             'Market': [],
@@ -974,9 +1369,12 @@ class MacroRegimePipelineApp:
     
     def display_regime_forecasts(self):
         """Display regime forecasting results"""
-        st.header("🔮 Regime Forecasting Analysis")
+        st.header("Regime Forecasting Analysis")
         
         results = st.session_state.pipeline_results
+        if results['forecast'].get('skipped') or results['transition_matrix'] is None:
+            st.info("Forecasting step was skipped.")
+            return
         
         # Forecast metrics
         col1, col2, col3, col4 = st.columns(4)
@@ -1012,7 +1410,7 @@ class MacroRegimePipelineApp:
             )
         
         # Transition matrix heatmap
-        st.subheader("📊 30-Day Regime Transition Matrix")
+        st.subheader("30-Day Regime Transition Matrix")
         
         transition_matrix = np.array(results['transition_matrix'])
         n_regimes = len(transition_matrix)
@@ -1154,6 +1552,42 @@ class MacroRegimePipelineApp:
             date_range = f"{df['date'].min().strftime('%Y-%m-%d')} to {df['date'].max().strftime('%Y-%m-%d')}"
             st.metric("Date Range", date_range)
         
+        # Preprocessing info
+        if st.session_state.preprocessing_metadata is not None:
+            with st.expander("Preprocessing Details"):
+                meta = st.session_state.preprocessing_metadata
+                
+                col_a, col_b = st.columns(2)
+                
+                with col_a:
+                    st.markdown("**NaN Handling**")
+                    nan_state = meta.get("nan_handler_state", {})
+                    st.write(f"- Strategy: `{nan_state.get('nan_strategy', 'n/a')}`")
+                    st.write(f"- Forward fill: `{nan_state.get('ffill', False)}`")
+                    all_nan_cols = nan_state.get("all_nan_cols", [])
+                    if all_nan_cols:
+                        st.write(f"- All-NaN columns: {len(all_nan_cols)}")
+                        st.caption(", ".join(all_nan_cols[:5]) + ("..." if len(all_nan_cols) > 5 else ""))
+                
+                with col_b:
+                    screening = meta.get("feature_screening")
+                    if screening:
+                        st.markdown("**Feature Screening**")
+                        st.write(f"- Initial features: {screening.get('initial_features', 'n/a')}")
+                        st.write(f"- Final features: {screening.get('final_features', 'n/a')}")
+                        st.write(f"- Methods: {', '.join(screening.get('methods_applied', []))}")
+                        
+                        dropped = screening.get("dropped", {})
+                        total_dropped = sum(len(v) for v in dropped.values())
+                        if total_dropped > 0:
+                            st.write(f"- Dropped: {total_dropped} features")
+                            for method, cols in dropped.items():
+                                if cols:
+                                    st.caption(f"  {method}: {len(cols)}")
+                    else:
+                        st.markdown("**Feature Screening**")
+                        st.write("- Not applied")
+        
         # Feature correlation matrix
         st.subheader("Feature Correlations")
         
@@ -1164,7 +1598,8 @@ class MacroRegimePipelineApp:
             selected_features = st.multiselect(
                 "Select features for correlation analysis",
                 numeric_cols,
-                default=numeric_cols[:min(10, len(numeric_cols))]
+                default=numeric_cols[:min(10, len(numeric_cols))],
+                key="explorer_corr_features"
             )
             
             if selected_features:
@@ -1193,7 +1628,8 @@ class MacroRegimePipelineApp:
         
         selected_feature = st.selectbox(
             "Select feature to visualize",
-            numeric_cols
+            numeric_cols,
+            key="explorer_viz_feature"
         )
         
         if selected_feature:
@@ -1262,7 +1698,7 @@ class MacroRegimePipelineApp:
             
             # Add regime legend if regimes are available
             if st.session_state.regime_labels is not None:
-                st.subheader("🏷️ Regime Legend")
+                st.subheader("Regime Legend")
                 regime_df = st.session_state.regime_labels
                 regime_info = []
                 
@@ -1286,7 +1722,7 @@ class MacroRegimePipelineApp:
         # Data sample
         st.subheader("Data Sample")
         
-        n_rows = st.slider("Number of rows to display", 10, 100, 25)
+        n_rows = st.slider("Number of rows to display", 10, 100, 25, key="explorer_n_rows")
         
         # Show data with regime labels if available
         display_df = df.head(n_rows)
@@ -1327,17 +1763,19 @@ class MacroRegimePipelineApp:
                     label="Download Complete Dataset (CSV)",
                     data=csv,
                     file_name=f"regime_analysis_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
-                    mime="text/csv"
+                    mime="text/csv",
+                    key="download_csv_btn"
                 )
             
             # Export pipeline results
             if st.session_state.pipeline_results:
-                results_json = json.dumps(st.session_state.pipeline_results, indent=2)
+                results_json = json.dumps(st.session_state.pipeline_results, indent=2, cls=NumpyJSONEncoder)
                 st.download_button(
                     label="Download Pipeline Results (JSON)",
                     data=results_json,
                     file_name=f"pipeline_results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
-                    mime="application/json"
+                    mime="application/json",
+                    key="download_json_btn"
                 )
         
         with col2:
@@ -1355,13 +1793,14 @@ class MacroRegimePipelineApp:
             """)
             
             # Model summary report
-            if st.button("Generate Summary Report"):
+            if st.button("Generate Summary Report", key="generate_report_btn"):
                 report = self._generate_summary_report()
                 st.download_button(
                     label="Download Summary Report (TXT)",
                     data=report,
                     file_name=f"regime_summary_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
-                    mime="text/plain"
+                    mime="text/plain",
+                    key="download_report_btn"
                 )
     
     def _generate_summary_report(self) -> str:
@@ -1427,7 +1866,7 @@ Portfolio Sharpe: {results['forecast']['final_metrics']['portfolio_sharpe']:.2f}
     def run(self):
         """Main app execution"""
         st.title("Macro Regime Modelling Pipeline")
-        st.markdown("### Complete implementation with GMM clustering, SHAP interpretation, and LSTM forecasting")
+        st.markdown("### GMM clustering, SHAP interpretation, and Markov-chain forecasting")
         
         # Check if pipeline should run
         if self.run_pipeline:

@@ -7,7 +7,6 @@ Includes parallel processing, memory management, and performance optimizations
 import numpy as np
 from sklearn.mixture import GaussianMixture
 from sklearn.metrics import adjusted_rand_score
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from functools import partial
 import multiprocessing as mp
 import warnings
@@ -44,19 +43,26 @@ def get_optimal_n_jobs():
 
 def bootstrap_sample_worker(args: Tuple) -> float:
     """
-    Worker function for parallel bootstrap sampling
-    Returns ARI score for a single bootstrap sample
+    Worker function for parallel bootstrap sampling.
+    Uses circular block bootstrap to preserve temporal autocorrelation.
+    Returns ARI score for a single bootstrap sample.
     """
     tensor, k_star, reference_labels, random_seed, sample_idx, params = args
-    
+
     try:
         n_samples = len(tensor)
-        
+
         # Set random seed for this worker
         np.random.seed(random_seed + sample_idx)
-        
-        # Resample with replacement
-        bootstrap_indices = np.random.choice(n_samples, size=n_samples, replace=True)
+
+        # Block bootstrap — preserves temporal structure
+        block_size = max(10, int(np.sqrt(n_samples)))
+        n_blocks = n_samples // block_size + 1
+        start_indices = np.random.choice(n_samples, size=n_blocks, replace=True)
+        bootstrap_indices = np.concatenate([
+            np.arange(start, start + block_size) % n_samples
+            for start in start_indices
+        ])[:n_samples]
         bootstrap_tensor = tensor[bootstrap_indices]
         
         # Fit GMM with optimized parameters
@@ -64,7 +70,7 @@ def bootstrap_sample_worker(args: Tuple) -> float:
             n_components=k_star,
             covariance_type=params['covariance_type'],
             n_init=params['n_init'],  # Reduced for speed
-            random_state=random_seed + sample_idx,
+            random_state=params.get('gmm_random_state', random_seed),
             max_iter=params['max_iter'],
             reg_covar=params['reg_covar'],
             tol=params['tol'],
@@ -74,7 +80,7 @@ def bootstrap_sample_worker(args: Tuple) -> float:
         gmm.fit(bootstrap_tensor)
         
         if not gmm.converged_:
-            return 0.0
+            return np.nan
         
         # Predict on original data
         bootstrap_labels = gmm.predict(tensor)
@@ -84,9 +90,9 @@ def bootstrap_sample_worker(args: Tuple) -> float:
         
         return ari
         
-    except Exception as e:
-        # Return 0 for failed samples
-        return 0.0
+    except Exception:
+        # Return NaN for failed samples
+        return np.nan
 
 
 def parallel_bootstrap_stability(tensor: np.ndarray, 
@@ -95,7 +101,11 @@ def parallel_bootstrap_stability(tensor: np.ndarray,
                                n_samples: int = 500,
                                random_seed: int = 42,
                                covariance_type: str = 'full',
-                               reg_covar: float = 1e-6) -> Dict:
+                               reg_covar: float = 1e-6,
+                               gmm_n_init: int = 10,
+                               gmm_max_iter: int = 500,
+                               gmm_tol: float = 1e-3,
+                               gmm_random_state: Optional[int] = None) -> Dict:
     """
     Parallel implementation of bootstrap stability check
     """
@@ -114,10 +124,11 @@ def parallel_bootstrap_stability(tensor: np.ndarray,
     # For large bootstrap samples, use faster parameters
     gmm_params = {
         'covariance_type': covariance_type,
-        'n_init': 10,  
-        'max_iter': 500, 
+        'n_init': gmm_n_init,
+        'max_iter': gmm_max_iter,
         'reg_covar': reg_covar,
-        'tol': 1e-3  # Increased tolerance
+        'tol': gmm_tol,
+        'gmm_random_state': gmm_random_state if gmm_random_state is not None else random_seed
     }
     
     # Prepare arguments for parallel execution
@@ -163,78 +174,45 @@ def parallel_bootstrap_stability(tensor: np.ndarray,
           f"({elapsed_total/n_samples:.2f}s per sample)")
     
     # Calculate statistics
-    aris = np.array(aris)
-    successful_aris = aris[aris > 0]
-    
+    aris = np.array(aris, dtype=float)
+    valid_mask = np.isfinite(aris)
+    valid_aris = aris[valid_mask]
+    failed_count = int(np.sum(~valid_mask))
+
+    # Check for degenerate constant-regime reference labels
+    n_unique_regimes = len(np.unique(reference_labels))
+    regime_changes = int(np.sum(np.diff(reference_labels) != 0))
+    regime_change_rate = regime_changes / max(1, len(reference_labels) - 1)
+
+    mean_valid = float(np.mean(valid_aris)) if len(valid_aris) > 0 else float('nan')
+    std_valid = float(np.std(valid_aris)) if len(valid_aris) > 0 else float('nan')
+    min_valid = float(np.min(valid_aris)) if len(valid_aris) > 0 else float('nan')
+    max_valid = float(np.max(valid_aris)) if len(valid_aris) > 0 else float('nan')
+    median_valid = float(np.median(valid_aris)) if len(valid_aris) > 0 else float('nan')
+    p10_valid = float(np.percentile(valid_aris, 10)) if len(valid_aris) > 0 else float('nan')
+    p90_valid = float(np.percentile(valid_aris, 90)) if len(valid_aris) > 0 else float('nan')
+
     return {
         'aris': aris.tolist(),
-        'mean_ari': float(np.mean(aris)),
-        'std_ari': float(np.std(aris)),
-        'min_ari': float(np.min(aris)),
-        'max_ari': float(np.max(aris)),
-        'n_successful': len(successful_aris),
-        'convergence_rate': len(successful_aris) / n_samples,
+        'mean_ari': mean_valid,
+        'std_ari': std_valid,
+        'min_ari': min_valid,
+        'max_ari': max_valid,
+        'median_ari': median_valid,
+        'p10_ari': p10_valid,
+        'p90_ari': p90_valid,
+        'n_successful': int(len(valid_aris)),
+        'n_failed': failed_count,
+        'convergence_rate': float(len(valid_aris) / n_samples),
         'execution_time': elapsed_total,
-        'n_workers': n_jobs
+        'n_workers': n_jobs,
+        'n_unique_regimes': n_unique_regimes,
+        'regime_change_rate': regime_change_rate,
     }
 
 
-def optimized_gmm_fit(tensor: np.ndarray, k: int, params: Dict) -> 'GMMCandidate':
-    """
-    Optimized GMM fitting with memory management
-    """
-    # Check available memory
-    if get_available_memory_gb() < 1.0:
-        gc.collect()  # Force garbage collection
-        
-    # Use mini-batch fitting for large datasets
-    if len(tensor) > 10000:
-        # Use mini-batch version
-        from sklearn.mixture import GaussianMixture
-        
-        gmm = GaussianMixture(
-            n_components=k,
-            covariance_type=params.get('covariance_type', 'full'),
-            n_init=params.get('n_init', 10),
-            random_state=params.get('random_seed', 42),
-            max_iter=params.get('max_iter', 1000),
-            reg_covar=params.get('reg_covar', 1e-6),
-            warm_start=True  # Use warm start for mini-batches
-        )
-        
-        # Fit in batches
-        batch_size = 5000
-        n_batches = (len(tensor) + batch_size - 1) // batch_size
-        
-        print(f"    Using mini-batch fitting with {n_batches} batches")
-        
-        for i in range(n_batches):
-            start_idx = i * batch_size
-            end_idx = min((i + 1) * batch_size, len(tensor))
-            batch = tensor[start_idx:end_idx]
-            
-            if i == 0:
-                gmm.fit(batch)
-            else:
-                # Incremental fit
-                gmm.fit(batch)
-    else:
-        # Standard fitting for smaller datasets
-        gmm = GaussianMixture(
-            n_components=k,
-            covariance_type=params.get('covariance_type', 'full'),
-            n_init=params.get('n_init', 100),
-            random_state=params.get('random_seed', 42),
-            max_iter=params.get('max_iter', 1000),
-            reg_covar=params.get('reg_covar', 1e-6)
-        )
-        
-        gmm.fit(tensor)
-    
-    return gmm
 
-
-def compute_icl_bic_aic(gmm: GaussianMixture, tensor: np.ndarray, k: int) -> Tuple[float, float, float]:
+def compute_icl_bic_aic(gmm: GaussianMixture, tensor: np.ndarray, k: int) -> Tuple[float, float, float, float]:
     """
     Efficiently compute ICL, BIC, and AIC for a fitted GMM
     """
@@ -275,36 +253,6 @@ def compute_icl_bic_aic(gmm: GaussianMixture, tensor: np.ndarray, k: int) -> Tup
     
     return log_likelihood, bic, aic, icl
 
-
-class MemoryMonitor:
-    """Monitor memory usage and prevent crashes"""
-    
-    def __init__(self, threshold_gb: float = 1.0):
-        self.threshold_gb = threshold_gb
-        self.initial_memory = psutil.Process(os.getpid()).memory_info().rss / (1024**3)
-    
-    def check_memory(self, stage: str = ""):
-        """Check if memory usage is within safe limits"""
-        current_memory = psutil.Process(os.getpid()).memory_info().rss / (1024**3)
-        available = get_available_memory_gb()
-        
-        if available < self.threshold_gb:
-            print(f"  Warning: Low memory at {stage}: {available:.1f}GB available")
-            gc.collect()  # Force garbage collection
-            
-            # Check again after GC
-            available_after = get_available_memory_gb()
-            if available_after < self.threshold_gb * 0.5:
-                raise MemoryError(f"Insufficient memory: only {available_after:.1f}GB available")
-        
-        return available
-    
-    def log_usage(self, stage: str = ""):
-        """Log current memory usage"""
-        current_memory = psutil.Process(os.getpid()).memory_info().rss / (1024**3)
-        delta = current_memory - self.initial_memory
-        print(f"  Memory usage at {stage}: {current_memory:.1f}GB "
-              f"(+{delta:.1f}GB from start)")
 
 
 def fast_elbow_detection(log_likelihoods: List[float], k_values: List[int]) -> int:

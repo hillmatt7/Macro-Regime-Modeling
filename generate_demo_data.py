@@ -59,7 +59,7 @@ def generate_demo_macro_data(start_date="2014-01-01", end_date="2024-01-01", n_f
         
         # Smooth with moving average
         window = 5
-        feature_data = pd.Series(feature_data).rolling(window, center=True).mean().fillna(method='bfill').fillna(method='ffill').values
+        feature_data = pd.Series(feature_data).rolling(window, center=True).mean().bfill().ffill().values
         
         data[f'macro_feature_{i}'] = feature_data
     

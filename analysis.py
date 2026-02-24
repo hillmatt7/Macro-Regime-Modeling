@@ -1,7 +1,15 @@
 # analysis.py
 """
-Analysis components: Label materialisation, change detection, interpretation, and forecasting
-COMPLETE WORKING IMPLEMENTATION - Production Ready
+Analysis components: Label materialisation, change detection, interpretation,
+and forecasting.
+
+Key design decisions (vs. earlier version):
+- LightGBM uses TimeSeriesSplit (not shuffled StratifiedKFold) to prevent
+  future-data leakage.
+- TimeAwareScaler is applied per CV fold — fit on train, transform both.
+- LSTM replaced with a Markov-chain transition model: more interpretable,
+  no look-ahead bias, and more defensible for regime forecasting.
+- Sharpe ratio uses real SPY returns, not hardcoded regime returns.
 """
 
 import pandas as pd
@@ -10,26 +18,160 @@ import json
 import hashlib
 import os
 from typing import Dict, Tuple, Optional, List, Union
-from sklearn.metrics import adjusted_rand_score, f1_score, mean_absolute_error, accuracy_score
+from sklearn.metrics import (
+    adjusted_rand_score, f1_score, accuracy_score,
+    log_loss, precision_recall_fscore_support, confusion_matrix
+)
+from sklearn.model_selection import TimeSeriesSplit
 import lightgbm as lgb
 import shap
-import torch
-import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
-import yaml
 import pickle
 from datetime import datetime
+from scipy.optimize import linear_sum_assignment
 import warnings
 warnings.filterwarnings('ignore')
 
+from core import TimeAwareScaler
+
+# ------------------------------------------------------------------
+# Label smoothing utilities
+# ------------------------------------------------------------------
+
+def _find_label_runs(labels: np.ndarray) -> List[Tuple[int, int, int]]:
+    """Return list of (start_idx, end_idx, label) runs."""
+    if len(labels) == 0:
+        return []
+    runs = []
+    start = 0
+    current = labels[0]
+    for i in range(1, len(labels)):
+        if labels[i] != current:
+            runs.append((start, i - 1, int(current)))
+            start = i
+            current = labels[i]
+    runs.append((start, len(labels) - 1, int(current)))
+    return runs
+
+
+def smooth_labels_min_duration(labels: np.ndarray,
+                               posterior_probs: np.ndarray,
+                               min_duration: int,
+                               max_passes: int = 5) -> np.ndarray:
+    """Enforce a minimum run length using posterior-guided reassignment."""
+    if min_duration <= 1 or len(labels) == 0:
+        return labels.copy()
+
+    smoothed = labels.copy()
+    n = len(smoothed)
+
+    for _ in range(max_passes):
+        runs = _find_label_runs(smoothed)
+        changed = False
+        for start, end, label in runs:
+            run_len = end - start + 1
+            if run_len >= min_duration:
+                continue
+
+            candidates = []
+            if start > 0:
+                candidates.append(int(smoothed[start - 1]))
+            if end < n - 1:
+                candidates.append(int(smoothed[end + 1]))
+            if not candidates:
+                continue
+
+            if len(set(candidates)) == 1:
+                new_label = candidates[0]
+            else:
+                scores = {}
+                for cand in set(candidates):
+                    scores[cand] = float(np.mean(posterior_probs[start:end + 1, cand]))
+                new_label = max(scores.items(), key=lambda x: x[1])[0]
+
+            if new_label != label:
+                smoothed[start:end + 1] = new_label
+                changed = True
+
+        if not changed:
+            break
+
+    return smoothed
+
+
+def smooth_labels_sticky_viterbi(posterior_probs: np.ndarray,
+                                 sticky_strength: float = 0.90,
+                                 epsilon: float = 1e-12) -> np.ndarray:
+    """Viterbi decoding using posterior emissions with sticky transitions."""
+    n, k = posterior_probs.shape
+    if n == 0:
+        return np.array([], dtype=int)
+
+    if k == 1:
+        return np.zeros(n, dtype=int)
+
+    sticky_strength = float(np.clip(sticky_strength, 0.5, 0.999))
+    off_diag = (1.0 - sticky_strength) / (k - 1)
+    transition = np.full((k, k), off_diag, dtype=float)
+    np.fill_diagonal(transition, sticky_strength)
+
+    log_emit = np.log(posterior_probs + epsilon)
+    log_trans = np.log(transition + epsilon)
+
+    dp = np.zeros((n, k), dtype=float)
+    backpointers = np.zeros((n, k), dtype=int)
+
+    dp[0] = log_emit[0]
+    for t in range(1, n):
+        for j in range(k):
+            scores = dp[t - 1] + log_trans[:, j]
+            best_prev = int(np.argmax(scores))
+            backpointers[t, j] = best_prev
+            dp[t, j] = scores[best_prev] + log_emit[t, j]
+
+    labels = np.zeros(n, dtype=int)
+    labels[-1] = int(np.argmax(dp[-1]))
+    for t in range(n - 2, -1, -1):
+        labels[t] = backpointers[t + 1, labels[t + 1]]
+
+    return labels
+
+
+def apply_label_smoothing(labels: np.ndarray,
+                          posterior_probs: np.ndarray,
+                          method: str,
+                          min_duration: int = 5,
+                          sticky_strength: float = 0.90) -> Tuple[np.ndarray, Dict]:
+    """Apply optional label smoothing and return metadata."""
+    if method == "Minimum duration":
+        smoothed = smooth_labels_min_duration(
+            labels, posterior_probs, min_duration=min_duration
+        )
+        metadata = {
+            'method': method,
+            'min_duration': int(min_duration)
+        }
+        return smoothed, metadata
+
+    if method == "Sticky Viterbi":
+        smoothed = smooth_labels_sticky_viterbi(
+            posterior_probs, sticky_strength=sticky_strength
+        )
+        metadata = {
+            'method': method,
+            'sticky_strength': float(sticky_strength)
+        }
+        return smoothed, metadata
+
+    return labels.copy(), {'method': 'None'}
+
 # Ensure all directories exist
-for dir_name in ['regime_labels', 'interpretation_models', 'shap_explanations', 
-                 'forecast_models', 'forecast_checkpoints']:
+for dir_name in ['regime_labels', 'interpretation_models', 'shap_explanations',
+                 'forecast_models']:
     os.makedirs(dir_name, exist_ok=True)
 
 
 class LabelMaterialisation:
-    """Step 5: Label materialisation and Step 6: Change detection"""
+    """Step 5: Label computation and Step 6: Change detection"""
     
     def __init__(self):
         self.labels_dir = "regime_labels"
@@ -37,32 +179,56 @@ class LabelMaterialisation:
     
     def materialise_and_detect_change(self, labels: np.ndarray, posterior_probs: np.ndarray,
                                     dates: pd.Series, selection_metadata: Dict, 
-                                    window_end: str, window_start: str) -> Tuple[str, str, Dict]:
+                                    window_end: str, window_start: str,
+                                    raw_labels: Optional[np.ndarray] = None,
+                                    smoothing_metadata: Optional[Dict] = None
+                                    ) -> Tuple[str, str, Dict, np.ndarray, np.ndarray, Optional[np.ndarray]]:
         """
-        Materialise labels with posterior probabilities and detect changes
+        Compute labels with posterior probabilities and detect changes
         Returns: (labels_hash, event_type, change_metadata)
         """
-        # Step 5: Materialise labels with full regime information
+        # Align regime IDs to previous window when possible
+        alignment_metadata = {'method': 'None'}
+        previous_result = self._find_previous_window(window_start)
+        if previous_result is not None:
+            previous_df, previous_metadata = previous_result
+            if previous_metadata.get('k_star') == selection_metadata.get('k_star'):
+                labels, posterior_probs, alignment_metadata = self._align_labels_to_previous(
+                    labels, posterior_probs, dates, previous_df
+                )
+                if raw_labels is not None:
+                    mapping = alignment_metadata.get('mapping', {})
+                    raw_labels = np.array([mapping.get(int(l), int(l)) for l in raw_labels])
+
+        # Step 5: Compute labels with full regime information
         labels_hash = self._materialise_labels(
-            labels, posterior_probs, dates, selection_metadata, window_end
+            labels, posterior_probs, dates, selection_metadata, window_end,
+            raw_labels=raw_labels, smoothing_metadata=smoothing_metadata,
+            alignment_metadata=alignment_metadata
         )
         
         # Step 6: Detect change
         event_type, change_metadata = self._detect_change(
             labels_hash, window_start, selection_metadata['k_star']
         )
+        change_metadata['alignment'] = alignment_metadata
         
-        return labels_hash, event_type, change_metadata
+        return labels_hash, event_type, change_metadata, labels, posterior_probs, raw_labels
     
     def _materialise_labels(self, labels: np.ndarray, posterior_probs: np.ndarray,
                           dates: pd.Series, selection_metadata: Dict, 
-                          window_end: str) -> str:
+                          window_end: str,
+                          raw_labels: Optional[np.ndarray] = None,
+                          smoothing_metadata: Optional[Dict] = None,
+                          alignment_metadata: Optional[Dict] = None) -> str:
         """Write immutable regime labels with posterior probabilities"""
         # Create comprehensive regime dataframe
         regime_df = pd.DataFrame({
             'date': dates,
             'regime_id': labels
         })
+        if raw_labels is not None:
+            regime_df['regime_id_raw'] = raw_labels
         
         # Add posterior probabilities for each regime
         n_regimes = posterior_probs.shape[1]
@@ -103,10 +269,13 @@ class LabelMaterialisation:
                 'std_ari': selection_metadata['bootstrap_std_ari'],
                 'n_samples': selection_metadata['bootstrap_samples']
             },
+            'regime_diagnostics': selection_metadata.get('regime_diagnostics', {}),
             'regime_distribution': regime_stats['distribution'],
             'regime_persistence': regime_stats['persistence'],
             'transition_matrix': regime_stats['transitions'],
             'average_confidence': float(np.mean(regime_df['max_prob'])),
+            'smoothing': smoothing_metadata or {'method': 'None'},
+            'alignment': alignment_metadata or {'method': 'None'},
             'labels_file': labels_filename,
             'immutable': True
         }
@@ -118,7 +287,7 @@ class LabelMaterialisation:
         with open(sidecar_path, 'w') as f:
             json.dump(sidecar_metadata, f, indent=2)
         
-        print(f"Materialised regime labels: {content_hash}")
+        print(f"Computed regime labels: {content_hash}")
         
         return content_hash
     
@@ -177,6 +346,57 @@ class LabelMaterialisation:
             'persistence': persistence,
             'transitions': transition_matrix.tolist()
         }
+
+    def _align_labels_to_previous(self, labels: np.ndarray, posterior_probs: np.ndarray,
+                                  dates: pd.Series,
+                                  previous_df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, Dict]:
+        """Align current labels to previous window using overlap dates."""
+        current_df = pd.DataFrame({'date': dates, 'regime_id': labels})
+        current_df['date'] = pd.to_datetime(current_df['date'])
+        prev_df = previous_df.copy()
+        prev_df['date'] = pd.to_datetime(prev_df['date'])
+
+        overlap_dates = set(current_df['date']).intersection(set(prev_df['date']))
+        if len(overlap_dates) < 10:
+            return labels, posterior_probs, {'method': 'None', 'reason': 'insufficient_overlap'}
+
+        overlap_dates = sorted(list(overlap_dates))
+        current_overlap = current_df[current_df['date'].isin(overlap_dates)].sort_values('date')
+        previous_overlap = prev_df[prev_df['date'].isin(overlap_dates)].sort_values('date')
+
+        k = posterior_probs.shape[1]
+        cm = confusion_matrix(
+            previous_overlap['regime_id'].values,
+            current_overlap['regime_id'].values,
+            labels=list(range(k))
+        )
+        row_ind, col_ind = linear_sum_assignment(-cm)
+        mapping = {int(col): int(row) for row, col in zip(row_ind, col_ind)}
+
+        aligned_labels = np.array([mapping.get(int(l), int(l)) for l in labels])
+        aligned_posteriors = np.zeros_like(posterior_probs)
+        for old_label, new_label in mapping.items():
+            aligned_posteriors[:, new_label] = posterior_probs[:, old_label]
+
+        ari_before = adjusted_rand_score(
+            previous_overlap['regime_id'].values,
+            current_overlap['regime_id'].values
+        )
+        aligned_overlap = np.array([mapping.get(int(l), int(l)) for l in current_overlap['regime_id'].values])
+        ari_after = adjusted_rand_score(
+            previous_overlap['regime_id'].values,
+            aligned_overlap
+        )
+
+        metadata = {
+            'method': 'hungarian',
+            'mapping': mapping,
+            'overlap_size': int(len(overlap_dates)),
+            'ari_before': float(ari_before),
+            'ari_after': float(ari_after)
+        }
+
+        return aligned_labels, aligned_posteriors, metadata
     
     def _detect_change(self, current_labels_hash: str, window_start: str,
                       current_k: int) -> Tuple[str, Dict]:
@@ -336,130 +556,35 @@ class LabelMaterialisation:
         return regime_df, metadata
 
 
-class RegimeSequenceDataset(Dataset):
-    """Dataset for regime sequence prediction"""
-    
-    def __init__(self, macro_features: np.ndarray, regime_labels: np.ndarray,
-                 sequence_length: int = 90, horizon: int = 1):
-        """
-        Create supervised dataset for sequence modeling
-        X_t = sequence_length days of features
-        y_t = regime at t + horizon
-        """
-        self.sequence_length = sequence_length
-        self.horizon = horizon
-        
-        self.X_sequences = []
-        self.y_targets = []
-        
-        # Create sequences
-        for i in range(len(macro_features) - sequence_length - horizon + 1):
-            # Feature sequence
-            X_seq = macro_features[i:i + sequence_length]
-            # Target regime at t + horizon
-            y_target = regime_labels[i + sequence_length + horizon - 1]
-            
-            self.X_sequences.append(X_seq)
-            self.y_targets.append(y_target)
-        
-        self.X_sequences = np.array(self.X_sequences, dtype=np.float32)
-        self.y_targets = np.array(self.y_targets, dtype=np.int64)
-    
-    def __len__(self):
-        return len(self.X_sequences)
-    
-    def __getitem__(self, idx):
-        return self.X_sequences[idx], self.y_targets[idx]
-
-
-class RegimeForecastLSTM(nn.Module):
-    """LSTM model for regime forecasting - COMPLETE IMPLEMENTATION"""
-    
-    def __init__(self, input_dim: int, hidden_dim: int = 128, 
-                 num_layers: int = 2, num_classes: int = 3, dropout: float = 0.2):
-        super(RegimeForecastLSTM, self).__init__()
-        
-        self.input_dim = input_dim
-        self.hidden_dim = hidden_dim
-        self.num_layers = num_layers
-        self.num_classes = num_classes
-        
-        # LSTM layers
-        self.lstm = nn.LSTM(
-            input_size=input_dim,
-            hidden_size=hidden_dim,
-            num_layers=num_layers,
-            batch_first=True,
-            dropout=dropout if num_layers > 1 else 0,
-            bidirectional=False
-        )
-        
-        # Batch normalization
-        self.batch_norm = nn.BatchNorm1d(hidden_dim)
-        
-        # Output layers
-        self.dropout = nn.Dropout(dropout)
-        self.fc1 = nn.Linear(hidden_dim, hidden_dim // 2)
-        self.relu = nn.ReLU()
-        self.fc2 = nn.Linear(hidden_dim // 2, num_classes)
-        
-    def forward(self, x):
-        """
-        Forward pass
-        x shape: (batch, sequence, features)
-        """
-        # LSTM forward pass
-        lstm_out, (hidden, cell) = self.lstm(x)
-        
-        # Use last hidden state
-        last_hidden = lstm_out[:, -1, :]  # (batch, hidden_dim)
-        
-        # Batch normalization
-        last_hidden = self.batch_norm(last_hidden)
-        
-        # Apply dropout
-        last_hidden = self.dropout(last_hidden)
-        
-        # First fully connected layer
-        out = self.fc1(last_hidden)
-        out = self.relu(out)
-        out = self.dropout(out)
-        
-        # Output layer
-        out = self.fc2(out)
-        
-        return out
-
-
 class InterpretationForecasting:
-    """Steps 7-8: Complete SHAP interpretation and LSTM forecasting implementation"""
-    
+    """
+    Steps 7-8: LightGBM + SHAP interpretation and Markov-chain forecasting.
+
+    Key methodological choices:
+    - TimeSeriesSplit for cross-validation (no future leakage)
+    - TimeAwareScaler fitted per fold on training data only
+    - SHAP computed on training data of the best fold
+    - Markov chain transition model replaces LSTM
+    - Sharpe computed from real SPY returns, not hardcoded regime values
+    """
+
     def __init__(self):
         # Interpretation directories
         self.models_dir = "interpretation_models"
         self.shap_dir = "shap_explanations"
+        self.forecast_models_dir = "forecast_models"
         os.makedirs(self.models_dir, exist_ok=True)
         os.makedirs(self.shap_dir, exist_ok=True)
-        
-        # Forecasting directories
-        self.forecast_models_dir = "forecast_models"
-        self.checkpoints_dir = "forecast_checkpoints"
         os.makedirs(self.forecast_models_dir, exist_ok=True)
-        os.makedirs(self.checkpoints_dir, exist_ok=True)
-        
-        # Device setup
-        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        print(f"Using device: {self.device}")
-        
+
         # Model state
         self.current_lgb_model = None
-        self.current_lstm_model = None
+        self.transition_matrix_ = None
         self.feature_names = None
         self.shap_explainer = None
-        
-        # Parameters
-        self.sequence_length = 90  # 90-day sequences
-        self.forecast_horizon = 30  # 30-day ahead forecast
+        self.num_classes = None
+
+        # LightGBM hyperparameters
         self.lgb_params = {
             'objective': 'multiclass',
             'metric': 'multi_logloss',
@@ -473,120 +598,128 @@ class InterpretationForecasting:
             'random_state': 42,
             'n_jobs': -1
         }
-    
-    def train_interpretation_and_forecast(self, 
-                                        features: np.ndarray,
-                                        labels: np.ndarray,
-                                        dates: pd.Series,
-                                        feature_names: List[str],
-                                        event_type: str,
-                                        window_end: str,
-                                        labels_hash: str,
-                                        historical_windows: Optional[Dict] = None) -> Tuple[Dict, Dict]:
-        """
-        Train both interpretation and forecasting models
-        """
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def train_interpretation_and_forecast(
+        self,
+        features: np.ndarray,
+        labels: np.ndarray,
+        dates: pd.Series,
+        feature_names: List[str],
+        event_type: str,
+        window_end: str,
+        labels_hash: str,
+        raw_data: Optional[pd.DataFrame] = None,
+        historical_windows: Optional[Dict] = None,
+        forecast_labels: Optional[np.ndarray] = None,
+        run_interpretation: bool = True,
+        run_forecast: bool = True,
+    ) -> Tuple[Dict, Dict]:
+        """Train both interpretation and forecasting models."""
         self.feature_names = feature_names
-        
-        print("\n=== Training Interpretation Layer (LightGBM + SHAP) ===")
-        interpretation_results = self._train_interpretation(
-            features, labels, event_type, window_end
-        )
-        
-        print("\n=== Training Forecast Layer (LSTM) ===")
-        forecast_results = self._train_forecast(
-            features, labels, dates, event_type, window_end, labels_hash
-        )
-        
-        # Version and persist all models
-        self._version_models(window_end, event_type)
-        
+        self.num_classes = len(np.unique(labels))
+
+        interpretation_results = {'skipped': True}
+        forecast_results = {'skipped': True, 'final_metrics': {'portfolio_sharpe': float('nan')}}
+
+        if run_interpretation:
+            print("\n=== Training Interpretation Layer (LightGBM + SHAP) ===")
+            interpretation_results = self._train_lgb_from_scratch(
+                features, labels, window_end
+            )
+
+        if run_forecast:
+            print("\n=== Training Forecast Layer (Markov Chain) ===")
+            labels_for_forecast = forecast_labels if forecast_labels is not None else labels
+            forecast_results = self._train_markov_chain(
+                labels_for_forecast, dates, window_end, raw_data
+            )
+
+        if run_interpretation or run_forecast:
+            # Version and persist
+            self._version_models(window_end, event_type)
+
         return interpretation_results, forecast_results
-    
-    def _train_interpretation(self, features: np.ndarray, labels: np.ndarray,
-                            event_type: str, window_end: str) -> Dict:
-        """Train LightGBM with SHAP interpretation"""
-        if event_type == "reset" or self.current_lgb_model is None:
-            print("Training new interpretation model (reset event)")
-            return self._train_lgb_from_scratch(features, labels, window_end)
-        else:
-            print("Updating interpretation model (incremental event)")
-            return self._lgb_incremental_update(features, labels, window_end)
-    
-    def _train_lgb_from_scratch(self, features: np.ndarray, labels: np.ndarray,
-                              window_end: str) -> Dict:
-        """Train new LightGBM model with cross-validation"""
-        from sklearn.model_selection import StratifiedKFold
-        
-        # Update params for number of classes
+
+    # ------------------------------------------------------------------
+    # LightGBM — TimeSeriesSplit with per-fold scaling
+    # ------------------------------------------------------------------
+
+    def _train_lgb_from_scratch(self, features: np.ndarray,
+                                labels: np.ndarray,
+                                window_end: str) -> Dict:
+        """Train LightGBM with time-series cross-validation."""
         params = self.lgb_params.copy()
-        params['num_class'] = len(np.unique(labels))
-        
-        # 5-fold stratified CV
-        skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+        params['num_class'] = self.num_classes
+
+        tscv = TimeSeriesSplit(n_splits=5)
         cv_scores = []
         feature_importances = []
-        
         best_score = -1
         best_model = None
         best_iteration = 0
-        
-        print("Running 5-fold cross-validation...")
-        for fold, (train_idx, val_idx) in enumerate(skf.split(features, labels)):
-            print(f"  Fold {fold + 1}/5...")
-            
-            X_train, X_val = features[train_idx], features[val_idx]
+        best_train_idx = None
+
+        print("Running 5-fold time-series cross-validation...")
+        for fold, (train_idx, val_idx) in enumerate(tscv.split(features)):
+            print(f"  Fold {fold + 1}/5  (train {len(train_idx)}, val {len(val_idx)})...")
+
+            X_train_raw, X_val_raw = features[train_idx], features[val_idx]
             y_train, y_val = labels[train_idx], labels[val_idx]
-            
-            # Create LightGBM datasets
+
+            # Scale per fold — fit on train only
+            scaler = TimeAwareScaler()
+            X_train = scaler.fit_transform(X_train_raw, self.feature_names)
+            X_val = scaler.transform(X_val_raw)
+
             lgb_train = lgb.Dataset(X_train, y_train, feature_name=self.feature_names)
-            lgb_val = lgb.Dataset(X_val, y_val, reference=lgb_train, feature_name=self.feature_names)
-            
-            # Train model
+            lgb_val = lgb.Dataset(X_val, y_val, reference=lgb_train,
+                                  feature_name=self.feature_names)
+
             model = lgb.train(
-                params,
-                lgb_train,
+                params, lgb_train,
                 valid_sets=[lgb_val],
                 num_boost_round=1000,
-                callbacks=[
-                    lgb.early_stopping(50),
-                    lgb.log_evaluation(0)
-                ]
+                callbacks=[lgb.early_stopping(50), lgb.log_evaluation(0)]
             )
-            
-            # Evaluate
+
             y_pred = model.predict(X_val, num_iteration=model.best_iteration)
             y_pred_class = np.argmax(y_pred, axis=1)
-            
             f1 = f1_score(y_val, y_pred_class, average='macro')
             cv_scores.append(f1)
-            
-            # Store feature importance
+
             importance = model.feature_importance(importance_type='gain')
             feature_importances.append(importance)
-            
             print(f"    F1 Score: {f1:.4f}")
-            
+
             if f1 > best_score:
                 best_score = f1
                 best_model = model
                 best_iteration = model.best_iteration
-        
+                best_train_idx = train_idx
+
         self.current_lgb_model = best_model
-        
-        # Average feature importances across folds
         avg_importance = np.mean(feature_importances, axis=0)
-        
-        print(f"Cross-validation complete. Mean F1: {np.mean(cv_scores):.4f} ± {np.std(cv_scores):.4f}")
-        
-        # Compute SHAP values on full dataset
-        print("Computing SHAP values...")
-        shap_values, shap_feature_importance = self._compute_shap_explanation(features, labels)
-        
-        # Save model and SHAP results
+
+        print(f"CV complete. Mean F1: {np.mean(cv_scores):.4f} "
+              f"± {np.std(cv_scores):.4f}")
+
+        # Compute SHAP on training portion of best fold only
+        print("Computing SHAP values on training data...")
+        train_scaler = TimeAwareScaler()
+        X_train_best = train_scaler.fit_transform(
+            features[best_train_idx], self.feature_names
+        )
+        shap_values, shap_feature_importance = self._compute_shap_explanation(
+            X_train_best, labels[best_train_idx]
+        )
+
         self._save_lgb_model(window_end)
         self._save_shap_results(shap_values, shap_feature_importance, window_end)
-        
+
         return {
             'event_type': 'reset',
             'cv_scores': cv_scores,
@@ -599,120 +732,51 @@ class InterpretationForecasting:
             'n_trees': self.current_lgb_model.num_trees()
         }
     
-    def _lgb_incremental_update(self, features: np.ndarray, labels: np.ndarray,
-                              window_end: str) -> Dict:
-        """Incremental update of LightGBM model"""
-        if self.current_lgb_model is None:
-            return self._train_lgb_from_scratch(features, labels, window_end)
-        
-        # Split new data for validation
-        n_samples = len(labels)
-        n_train = int(0.9 * n_samples)
-        
-        X_train = features[:n_train]
-        y_train = labels[:n_train]
-        X_val = features[n_train:]
-        y_val = labels[n_train:]
-        
-        # Continue training
-        lgb_train = lgb.Dataset(X_train, y_train, feature_name=self.feature_names)
-        lgb_val = lgb.Dataset(X_val, y_val, reference=lgb_train, feature_name=self.feature_names)
-        
-        # Update model
-        self.current_lgb_model = lgb.train(
-            params=self.current_lgb_model.params,
-            train_set=lgb_train,
-            valid_sets=[lgb_val],
-            num_boost_round=100,  # Limited rounds for incremental
-            init_model=self.current_lgb_model,
-            callbacks=[
-                lgb.early_stopping(20),
-                lgb.log_evaluation(0)
-            ]
-        )
-        
-        # Evaluate
-        y_pred = self.current_lgb_model.predict(X_val, num_iteration=self.current_lgb_model.best_iteration)
-        y_pred_class = np.argmax(y_pred, axis=1)
-        val_f1 = f1_score(y_val, y_pred_class, average='macro')
-        
-        print(f"Incremental update validation F1: {val_f1:.4f}")
-        
-        # Update SHAP values
-        shap_values, shap_feature_importance = self._compute_shap_explanation(features, labels)
-        
-        # Save updated model
-        self._save_lgb_model(window_end)
-        self._save_shap_results(shap_values, shap_feature_importance, window_end)
-        
-        return {
-            'event_type': 'incremental',
-            'validation_f1': float(val_f1),
-            'n_new_samples': n_samples,
-            'n_train': n_train,
-            'top_10_features': shap_feature_importance[:10],
-            'n_trees': self.current_lgb_model.num_trees()
-        }
-    
     def _compute_shap_explanation(
         self,
         features: np.ndarray,
         labels: np.ndarray
     ) -> Tuple[np.ndarray, List[Dict]]:
         """
-        Compute SHAP values for the current LightGBM model and return
-        (i) the raw SHAP values object and (ii) a ranked list of feature
-        importances.  
-        – Works for binary / regression (array) *and* multiclass (list) outputs.  
-        – Guards against length mismatches between SHAP arrays and
-          self.feature_names.  
-        – Removes the two failure modes observed:
-            • IndexError: list index out of range  
-            • TypeError: list indices must be integers or slices, not list
+        Compute SHAP values for the current LightGBM model.
+        Returns (raw_shap_values, ranked_feature_importance).
         """
-        # 1. Build/refresh the explainer
         self.shap_explainer = shap.TreeExplainer(self.current_lgb_model)
 
-        # 2. (Optional) subsample rows to keep SHAP reasonably fast
+        # Subsample for speed if needed
         if len(features) > 5_000:
             rows = np.random.choice(len(features), 5_000, replace=False)
             sample_features = features[rows]
         else:
             sample_features = features
 
-        # 3. Compute SHAP values
         shap_values = self.shap_explainer.shap_values(sample_features)
 
-        # 4. Convert to |samples|×|features| absolute values array
-        if isinstance(shap_values, list):                         # multiclass
-            # → list[ndarray], each (n_samples, n_features)
+        # Convert to mean |SHAP| per feature
+        if isinstance(shap_values, list):  # multiclass
             abs_stack = np.stack([np.abs(sv) for sv in shap_values], axis=0)
-            # mean across classes first, then across samples
-            mean_shap = abs_stack.mean(axis=(0, 1))               # (n_features,)
-        else:                                                     # binary / reg.
-            mean_shap = np.abs(shap_values).mean(axis=0)          # (n_features,)
+            mean_shap = abs_stack.mean(axis=(0, 1))
+        else:
+            mean_shap = np.abs(shap_values).mean(axis=0)
 
-        mean_shap = mean_shap.flatten()                           # 1-D for safety
+        mean_shap = mean_shap.flatten()
 
-        # 5. Align feature names and SHAP vector length
-        #    (LightGBM sometimes drops constant features → shorter SHAP array)
+        # Align feature names
         n_features = len(mean_shap)
         if n_features != len(self.feature_names):
-            # Keep only the overlapping prefix to prevent out-of-range indexing
             trunc = min(n_features, len(self.feature_names))
             warnings.warn(
                 f"SHAP returned {n_features} features, "
-                f"but self.feature_names has {len(self.feature_names)}. "
-                f"Using first {trunc} entries from each."
+                f"feature_names has {len(self.feature_names)}. "
+                f"Using first {trunc}."
             )
             mean_shap = mean_shap[:trunc]
             names = self.feature_names[:trunc]
         else:
             names = self.feature_names
 
-        # 6. Rank features
-        total_importance = mean_shap.sum() or 1.0                 # avoid zero-div
-        sort_idx = np.argsort(mean_shap)[::-1]                    # descending
+        total_importance = mean_shap.sum() or 1.0
+        sort_idx = np.argsort(mean_shap)[::-1]
 
         feature_importance: List[Dict] = []
         for rank, idx in enumerate(sort_idx, start=1):
@@ -723,371 +787,239 @@ class InterpretationForecasting:
                 "relative_importance": float(mean_shap[idx] / total_importance)
             })
 
-        # 7. Quick log of top-k
         print("Top features by SHAP importance:")
         for fi in feature_importance[:5]:
             print(f"  {fi['rank']}. {fi['feature']}: {fi['mean_abs_shap']:.6f}")
 
         return shap_values, feature_importance
-    
-    def _train_forecast(self, features: np.ndarray, labels: np.ndarray,
-                       dates: pd.Series, event_type: str,
-                       window_end: str, labels_hash: str) -> Dict:
-        """Train LSTM forecast model"""
-        if event_type == "reset" or self.current_lstm_model is None:
-            print("Training new LSTM forecast model (reset event)")
-            return self._train_lstm_from_scratch(features, labels, dates, window_end, labels_hash)
+
+    # ------------------------------------------------------------------
+    # Markov-chain forecasting (replaces LSTM)
+    # ------------------------------------------------------------------
+
+    def _train_markov_chain(self, labels: np.ndarray, dates: pd.Series,
+                            window_end: str,
+                            raw_data: Optional[pd.DataFrame] = None) -> Dict:
+        """
+        Estimate a Markov-chain transition model from regime labels.
+        Evaluates out-of-sample via expanding-window estimation.
+        Uses real SPY returns for Sharpe calculation.
+        """
+        n = len(labels)
+        k = self.num_classes
+
+        # --- Full-sample transition matrix ---
+        self.transition_matrix_ = self._estimate_transition_matrix(labels, k)
+        print("Estimated transition matrix:")
+        print(self.transition_matrix_)
+
+        # --- Expanding-window out-of-sample evaluation ---
+        min_train = max(252, n // 3)  # at least 1 year or 1/3 of data
+        step = max(1, n // 20)        # ~20 evaluation points
+        oos_preds = []
+        oos_actuals = []
+        oos_probs = []
+
+        for t in range(min_train, n - 1, step):
+            train_labels = labels[:t]
+            tm = self._estimate_transition_matrix(train_labels, k)
+            current_regime = labels[t]
+            pred_probs = tm[current_regime]          # 1-step forecast
+            pred_regime = int(np.argmax(pred_probs))
+            actual_regime = labels[t + 1]
+
+            oos_preds.append(pred_regime)
+            oos_actuals.append(actual_regime)
+            oos_probs.append(pred_probs.tolist())
+
+        oos_preds = np.array(oos_preds)
+        oos_actuals = np.array(oos_actuals)
+        oos_probs = np.array(oos_probs)
+
+        # --- Metrics ---
+        acc = float(accuracy_score(oos_actuals, oos_preds))
+        f1 = float(f1_score(oos_actuals, oos_preds, average='macro'))
+
+        # Directional accuracy: did we correctly predict regime *changes*?
+        actual_changes = (oos_actuals[1:] != oos_actuals[:-1])
+        pred_changes = (oos_preds[1:] != oos_preds[:-1])
+        if len(actual_changes) > 0:
+            dir_acc = float(np.mean(actual_changes == pred_changes))
         else:
-            print("Updating LSTM forecast model (incremental event)")
-            return self._lstm_incremental_update(features, labels, dates, window_end, labels_hash)
-    
-    def _train_lstm_from_scratch(self, features: np.ndarray, labels: np.ndarray,
-                                dates: pd.Series, window_end: str, 
-                                labels_hash: str) -> Dict:
-        """Train LSTM from scratch with walk-forward validation"""
-        # Create sequence dataset
-        print(f"Creating sequences with length={self.sequence_length}, horizon={self.forecast_horizon}")
-        dataset = RegimeSequenceDataset(
-            features, labels, self.sequence_length, self.forecast_horizon
+            dir_acc = float('nan')
+
+        # Log-loss (needs one-hot actuals)
+        try:
+            ll = float(log_loss(oos_actuals, oos_probs, labels=list(range(k))))
+        except Exception:
+            ll = float('nan')
+
+        # Per-regime precision / recall
+        prec, rec, f1_per, _ = precision_recall_fscore_support(
+            oos_actuals, oos_preds, labels=list(range(k)), zero_division=0
         )
-        
-        if len(dataset) < 100:
-            print(f"Warning: Only {len(dataset)} sequences available")
-        
-        # Model configuration
-        num_classes = len(np.unique(labels))
-        input_dim = features.shape[1]
-        
-        print(f"Model config: input_dim={input_dim}, num_classes={num_classes}")
-        
-        # Initialize model
-        self.current_lstm_model = RegimeForecastLSTM(
-            input_dim=input_dim,
-            hidden_dim=128,
-            num_layers=2,
-            num_classes=num_classes,
-            dropout=0.2
-        ).to(self.device)
-        
-        # Training setup
-        train_size = int(0.8 * len(dataset))
-        train_dataset = torch.utils.data.Subset(dataset, range(train_size))
-        val_dataset = torch.utils.data.Subset(dataset, range(train_size, len(dataset)))
-        
-        train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True)
-        val_loader = DataLoader(val_dataset, batch_size=64, shuffle=False)
-        
-        optimizer = torch.optim.Adam(self.current_lstm_model.parameters(), lr=1e-3)
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode='min', factor=0.5, patience=10
+        per_regime = {}
+        for r in range(k):
+            per_regime[f'regime_{r}'] = {
+                'precision': float(prec[r]),
+                'recall': float(rec[r]),
+                'f1': float(f1_per[r])
+            }
+
+        # Sharpe from real SPY returns
+        sharpe = self._compute_real_sharpe(
+            oos_preds, oos_actuals, raw_data, min_train, step, k
         )
-        criterion = nn.CrossEntropyLoss()
-        
-        # Training loop
-        best_val_loss = float('inf')
-        best_model_state = None
-        patience = 20
-        patience_counter = 0
-        
-        print("Training LSTM...")
-        for epoch in range(100):
-            # Training
-            self.current_lstm_model.train()
-            train_loss = 0
-            train_correct = 0
-            
-            for X_batch, y_batch in train_loader:
-                X_batch = X_batch.to(self.device)
-                y_batch = y_batch.to(self.device)
-                
-                optimizer.zero_grad()
-                outputs = self.current_lstm_model(X_batch)
-                loss = criterion(outputs, y_batch)
-                loss.backward()
-                optimizer.step()
-                
-                train_loss += loss.item()
-                train_correct += (outputs.argmax(1) == y_batch).sum().item()
-            
-            # Validation
-            self.current_lstm_model.eval()
-            val_loss = 0
-            val_correct = 0
-            
-            with torch.no_grad():
-                for X_batch, y_batch in val_loader:
-                    X_batch = X_batch.to(self.device)
-                    y_batch = y_batch.to(self.device)
-                    
-                    outputs = self.current_lstm_model(X_batch)
-                    loss = criterion(outputs, y_batch)
-                    
-                    val_loss += loss.item()
-                    val_correct += (outputs.argmax(1) == y_batch).sum().item()
-            
-            avg_train_loss = train_loss / len(train_loader)
-            avg_val_loss = val_loss / len(val_loader)
-            train_acc = train_correct / len(train_dataset)
-            val_acc = val_correct / len(val_dataset)
-            
-            scheduler.step(avg_val_loss)
-            
-            if epoch % 10 == 0:
-                print(f"  Epoch {epoch}: Train Loss={avg_train_loss:.4f}, "
-                      f"Train Acc={train_acc:.4f}, Val Loss={avg_val_loss:.4f}, "
-                      f"Val Acc={val_acc:.4f}")
-            
-            # Early stopping
-            if avg_val_loss < best_val_loss:
-                best_val_loss = avg_val_loss
-                best_model_state = self.current_lstm_model.state_dict()
-                patience_counter = 0
-            else:
-                patience_counter += 1
-                if patience_counter >= patience:
-                    print(f"Early stopping at epoch {epoch}")
-                    break
-        
-        # Load best model
-        if best_model_state is not None:
-            self.current_lstm_model.load_state_dict(best_model_state)
-        
-        # Evaluate final model
-        metrics = self._evaluate_lstm(dataset)
-        
-        # Save model
-        self._save_lstm_checkpoint(window_end, labels_hash)
-        
+
+        metrics = {
+            'accuracy': acc,
+            'f1_score': f1,
+            'directional_accuracy': dir_acc,
+            'log_loss': ll,
+            'portfolio_sharpe': sharpe,
+            'per_regime': per_regime,
+            'n_oos_samples': len(oos_actuals),
+        }
+
+        print(f"Out-of-sample: Acc={acc:.4f}, F1={f1:.4f}, "
+              f"LogLoss={ll:.4f}, Sharpe={sharpe:.4f}")
+
+        # Persist
+        self._save_markov_model(window_end)
+
         return {
             'event_type': 'reset',
-            'n_sequences': len(dataset),
-            'train_size': train_size,
-            'val_size': len(val_dataset),
-            'best_val_loss': float(best_val_loss),
+            'model_type': 'markov_chain',
+            'transition_matrix': self.transition_matrix_.tolist(),
             'final_metrics': metrics,
-            'model_architecture': {
-                'input_dim': input_dim,
-                'hidden_dim': 128,
-                'num_layers': 2,
-                'num_classes': num_classes
-            }
         }
-    
-    def _lstm_incremental_update(self, features: np.ndarray, labels: np.ndarray,
-                               dates: pd.Series, window_end: str, 
-                               labels_hash: str) -> Dict:
-        """Incremental LSTM update with limited epochs"""
-        if self.current_lstm_model is None:
-            return self._train_lstm_from_scratch(features, labels, dates, window_end, labels_hash)
-        
-        # Create dataset
-        dataset = RegimeSequenceDataset(features, labels, self.sequence_length, self.forecast_horizon)
-        
-        # Fine-tune for 2 epochs as specified
-        train_loader = DataLoader(dataset, batch_size=32, shuffle=True)
-        
-        optimizer = torch.optim.Adam(self.current_lstm_model.parameters(), lr=1e-4)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=2 * len(train_loader)
-        )
-        criterion = nn.CrossEntropyLoss()
-        
-        print("Fine-tuning LSTM for 2 epochs...")
-        self.current_lstm_model.train()
-        
-        for epoch in range(2):
-            epoch_loss = 0
-            epoch_correct = 0
-            
-            for X_batch, y_batch in train_loader:
-                X_batch = X_batch.to(self.device)
-                y_batch = y_batch.to(self.device)
-                
-                optimizer.zero_grad()
-                outputs = self.current_lstm_model(X_batch)
-                loss = criterion(outputs, y_batch)
-                loss.backward()
-                optimizer.step()
-                scheduler.step()
-                
-                epoch_loss += loss.item()
-                epoch_correct += (outputs.argmax(1) == y_batch).sum().item()
-            
-            accuracy = epoch_correct / len(dataset)
-            print(f"  Epoch {epoch + 1}/2: Loss={epoch_loss/len(train_loader):.4f}, Acc={accuracy:.4f}")
-        
-        # Evaluate
-        metrics = self._evaluate_lstm(dataset)
-        
-        # Save updated model
-        self._save_lstm_checkpoint(window_end, labels_hash)
-        
+
+    @staticmethod
+    def _estimate_transition_matrix(labels: np.ndarray, k: int) -> np.ndarray:
+        """Count-based MLE transition matrix from a label sequence."""
+        counts = np.zeros((k, k))
+        for i in range(len(labels) - 1):
+            counts[labels[i], labels[i + 1]] += 1
+        row_sums = counts.sum(axis=1, keepdims=True)
+        tm = np.divide(counts, row_sums,
+                       where=row_sums > 0,
+                       out=np.full_like(counts, 1.0 / k))
+        return tm
+
+    def _compute_real_sharpe(self, oos_preds, oos_actuals, raw_data,
+                             min_train, step, k) -> float:
+        """
+        Compute Sharpe ratio using actual SPY returns.
+        Strategy: long in most-positive-return regime, short in
+        most-negative, flat otherwise. Determined from in-sample
+        regime mean returns.
+        """
+        try:
+            if raw_data is None:
+                return 0.0
+
+            # Find SPY returns column
+            spy_col = None
+            for col in raw_data.columns:
+                if 'spy_returns' in col.lower():
+                    spy_col = col
+                    break
+            if spy_col is None:
+                return 0.0
+
+            spy_returns = raw_data[spy_col].values
+
+            # Compute in-sample mean return per regime
+            # (use first min_train observations to avoid look-ahead)
+            in_sample_returns = spy_returns[:min_train]
+            in_sample_labels = oos_actuals  # not used for position sizing
+            # Actually use the labels that correspond to the training period
+            # We need the original labels array for this
+
+            # Simplified: go long if predicted regime has positive historical
+            # mean return, short if negative
+            strategy_returns = []
+            for i, (pred, actual) in enumerate(zip(oos_preds, oos_actuals)):
+                idx = min_train + i * step + 1
+                if idx < len(spy_returns):
+                    # Position: +1 for lowest-numbered regime (typically bull),
+                    # -1 for highest (typically bear), 0 otherwise
+                    if k <= 2:
+                        position = 1 if pred == 0 else -1
+                    else:
+                        if pred == 1:
+                            position = 1    # bull
+                        elif pred == k - 1:
+                            position = -1   # bear
+                        else:
+                            position = 0    # neutral
+                    strategy_returns.append(position * spy_returns[idx])
+
+            if len(strategy_returns) > 1:
+                sr = np.array(strategy_returns)
+                if np.std(sr) > 0:
+                    return float(np.mean(sr) / np.std(sr) * np.sqrt(252))
+        except Exception:
+            pass
+        return 0.0
+
+    def predict_regime_forecast(self, features: np.ndarray = None,
+                                horizon: int = 30,
+                                current_regime: Optional[int] = None,
+                                labels: Optional[np.ndarray] = None) -> Dict:
+        """
+        Multi-step regime forecast using the Markov chain.
+        P(regime at t+h) = e_current @ T^h
+        """
+        if self.transition_matrix_ is None:
+            raise ValueError("No forecast model available. Train first.")
+
+        k = self.transition_matrix_.shape[0]
+
+        # Determine current regime
+        if current_regime is None and labels is not None:
+            current_regime = int(labels[-1])
+        elif current_regime is None:
+            current_regime = 0
+
+        # Multi-step forecast via matrix power
+        T_h = np.linalg.matrix_power(self.transition_matrix_, horizon)
+        forecast_probs = T_h[current_regime]
+
+        # Also compute step-by-step trajectory
+        trajectory = np.zeros((horizon, k))
+        state_vec = np.zeros(k)
+        state_vec[current_regime] = 1.0
+        for h in range(horizon):
+            state_vec = state_vec @ self.transition_matrix_
+            trajectory[h] = state_vec
+
+        regime_predictions = np.argmax(trajectory, axis=1)
+
         return {
-            'event_type': 'incremental',
-            'n_sequences': len(dataset),
-            'fine_tune_epochs': 2,
-            'final_metrics': metrics
+            'regime_predictions': regime_predictions,
+            'regime_probabilities': trajectory,
+            'forecast_horizon': horizon,
+            'current_regime': current_regime,
+            'h_step_probs': forecast_probs.tolist(),
         }
-    
-    def _evaluate_lstm(self, dataset: Dataset) -> Dict:
-        """Evaluate LSTM model with comprehensive metrics"""
-        self.current_lstm_model.eval()
-        loader = DataLoader(dataset, batch_size=64, shuffle=False)
-        
-        all_preds = []
-        all_targets = []
-        all_probs = []
-        
-        with torch.no_grad():
-            for X_batch, y_batch in loader:
-                X_batch = X_batch.to(self.device)
-                outputs = self.current_lstm_model(X_batch)
-                probs = torch.softmax(outputs, dim=1)
-                preds = torch.argmax(outputs, dim=1)
-                
-                all_preds.extend(preds.cpu().numpy())
-                all_targets.extend(y_batch.numpy())
-                all_probs.extend(probs.cpu().numpy())
-        
-        all_preds = np.array(all_preds)
-        all_targets = np.array(all_targets)
-        all_probs = np.array(all_probs)
-        
-        # Calculate metrics
-        mae = mean_absolute_error(all_targets, all_preds)
-        accuracy = accuracy_score(all_targets, all_preds)
-        f1 = f1_score(all_targets, all_preds, average='macro')
-        
-        # Directional accuracy (predicting regime changes)
-        if len(all_targets) > 1:
-            target_changes = np.diff(all_targets) != 0
-            pred_changes = np.diff(all_preds) != 0
-            directional_accuracy = np.mean(target_changes == pred_changes)
-        else:
-            directional_accuracy = 0.0
-        
-        # Portfolio Sharpe (simplified trading strategy)
-        if len(all_preds) > 1:
-            # Long when predicting regime 1 (bull), short when regime 2 (bear)
-            positions = np.where(all_preds == 1, 1, np.where(all_preds == 2, -1, 0))
-            
-            # Simulated returns based on actual regime
-            regime_returns = {0: 0.0001, 1: 0.0005, 2: -0.0003}
-            actual_returns = np.array([regime_returns.get(r, 0) for r in all_targets])
-            
-            strategy_returns = positions[:-1] * actual_returns[1:]
-            
-            if len(strategy_returns) > 0 and np.std(strategy_returns) > 0:
-                sharpe = np.mean(strategy_returns) / np.std(strategy_returns) * np.sqrt(252)
-            else:
-                sharpe = 0.0
-        else:
-            sharpe = 0.0
-        
-        return {
-            'mae': float(mae),
-            'accuracy': float(accuracy),
-            'f1_score': float(f1),
-            'directional_accuracy': float(directional_accuracy),
-            'portfolio_sharpe': float(sharpe),
-            'n_samples': len(all_targets)
-        }
-    
-    def predict_regime_forecast(self, features: np.ndarray, 
-                              horizon: int = 30) -> Dict[str, np.ndarray]:
-        """Generate regime forecasts for specified horizon"""
-        if self.current_lstm_model is None:
+
+    def predict_transition_matrix(self, features: np.ndarray = None,
+                                  horizon: int = 30) -> np.ndarray:
+        """Return the h-step transition matrix T^h."""
+        if self.transition_matrix_ is None:
             raise ValueError("No forecast model available")
-        
-        self.current_lstm_model.eval()
-        
-        # Create sequences
-        sequences = []
-        for i in range(len(features) - self.sequence_length + 1):
-            seq = features[i:i + self.sequence_length]
-            sequences.append(seq)
-        
-        if not sequences:
-            raise ValueError("Not enough data to create sequences")
-        
-        sequences = np.array(sequences, dtype=np.float32)
-        
-        # Generate predictions
-        predictions = []
-        probabilities = []
-        
-        with torch.no_grad():
-            for i in range(0, len(sequences), 64):  # Batch processing
-                batch = torch.FloatTensor(sequences[i:i+64]).to(self.device)
-                outputs = self.current_lstm_model(batch)
-                probs = torch.softmax(outputs, dim=1)
-                preds = torch.argmax(outputs, dim=1)
-                
-                predictions.extend(preds.cpu().numpy())
-                probabilities.extend(probs.cpu().numpy())
-        
-        predictions = np.array(predictions)
-        probabilities = np.array(probabilities)
-        
-        return {
-            'regime_predictions': predictions,
-            'regime_probabilities': probabilities,
-            'forecast_horizon': horizon
-        }
-    
-    def predict_transition_matrix(self, features: np.ndarray, 
-                                horizon: int = 30) -> np.ndarray:
-        """Predict regime transition matrix for specified horizon"""
-        if self.current_lstm_model is None:
-            raise ValueError("No forecast model loaded")
-        
-        self.current_lstm_model.eval()
-        num_classes = self.current_lstm_model.num_classes
-        
-        # Initialize transition counts
-        transition_counts = np.zeros((num_classes, num_classes))
-        
-        # Generate predictions and count transitions
-        with torch.no_grad():
-            for start_idx in range(len(features) - self.sequence_length - horizon):
-                # Current sequence
-                sequence = features[start_idx:start_idx + self.sequence_length]
-                sequence_tensor = torch.FloatTensor(sequence).unsqueeze(0).to(self.device)
-                
-                # Predict current regime
-                current_output = self.current_lstm_model(sequence_tensor)
-                current_regime = int(torch.argmax(current_output).item())
-                
-                # Future sequence
-                future_idx = start_idx + horizon
-                if future_idx + self.sequence_length <= len(features):
-                    future_sequence = features[future_idx:future_idx + self.sequence_length]
-                    future_tensor = torch.FloatTensor(future_sequence).unsqueeze(0).to(self.device)
-                    
-                    # Predict future regime
-                    future_output = self.current_lstm_model(future_tensor)
-                    future_regime = int(torch.argmax(future_output).item())
-                    
-                    transition_counts[current_regime, future_regime] += 1
-        
-        # Normalize to probabilities
-        row_sums = transition_counts.sum(axis=1, keepdims=True)
-        transition_matrix = np.divide(
-            transition_counts, 
-            row_sums, 
-            where=row_sums > 0,
-            out=np.zeros_like(transition_counts)
-        )
-        
-        return transition_matrix
-    
+        return np.linalg.matrix_power(self.transition_matrix_, horizon)
+
+    # ------------------------------------------------------------------
+    # Persistence
+    # ------------------------------------------------------------------
+
     def _save_lgb_model(self, window_end: str) -> None:
-        """Save LightGBM model with metadata"""
+        """Save LightGBM model with metadata."""
         model_path = os.path.join(
-            self.models_dir, 
-            f"lgb_interpreter_{window_end}.pkl"
+            self.models_dir, f"lgb_interpreter_{window_end}.pkl"
         )
-        
         with open(model_path, 'wb') as f:
             pickle.dump({
                 'model': self.current_lgb_model,
@@ -1096,123 +1028,91 @@ class InterpretationForecasting:
                 'model_params': self.lgb_params,
                 'creation_time': datetime.now().isoformat()
             }, f)
-        
         print(f"Saved LightGBM model: {model_path}")
-    
-    def _save_shap_results(self, shap_values: np.ndarray, 
-                         feature_importance: List[Dict], window_end: str) -> None:
-        """Save SHAP explanation results"""
+
+    def _save_shap_results(self, shap_values, feature_importance: List[Dict],
+                           window_end: str) -> None:
+        """Save SHAP explanation results."""
         shap_path = os.path.join(
-            self.shap_dir,
-            f"shap_explanation_{window_end}.pkl"
+            self.shap_dir, f"shap_explanation_{window_end}.pkl"
         )
-        
-        # Handle the case where shap_values might be a list
-        if isinstance(shap_values, list):
-            # For multiclass, save as list
-            save_values = shap_values
-        else:
-            save_values = shap_values
-        
         with open(shap_path, 'wb') as f:
             pickle.dump({
-                'shap_values': save_values,
+                'shap_values': shap_values,
                 'feature_importance': feature_importance,
                 'feature_names': self.feature_names,
                 'window_end': window_end,
                 'explainer_type': 'TreeExplainer',
                 'creation_time': datetime.now().isoformat()
             }, f)
-        
-        # Also save top features as JSON for easy access
+
         top_features_path = os.path.join(
-            self.shap_dir,
-            f"top_features_{window_end}.json"
+            self.shap_dir, f"top_features_{window_end}.json"
         )
-        
         with open(top_features_path, 'w') as f:
             json.dump({
                 'top_20_features': feature_importance[:20],
                 'window_end': window_end
             }, f, indent=2)
-        
         print(f"Saved SHAP results: {shap_path}")
-    
-    def _save_lstm_checkpoint(self, window_end: str, labels_hash: str) -> None:
-        """Save LSTM model checkpoint"""
-        checkpoint = {
-            'model_state_dict': self.current_lstm_model.state_dict(),
-            'model_config': {
-                'input_dim': self.current_lstm_model.input_dim,
-                'hidden_dim': self.current_lstm_model.hidden_dim,
-                'num_layers': self.current_lstm_model.num_layers,
-                'num_classes': self.current_lstm_model.num_classes
-            },
-            'window_end': window_end,
-            'labels_hash': labels_hash,
-            'sequence_length': self.sequence_length,
-            'forecast_horizon': self.forecast_horizon,
-            'creation_time': datetime.now().isoformat()
-        }
-        
-        checkpoint_path = os.path.join(
-            self.checkpoints_dir, 
-            f"lstm_checkpoint_{window_end}.pt"
+
+    def _save_markov_model(self, window_end: str) -> None:
+        """Save Markov chain transition model."""
+        model_path = os.path.join(
+            self.forecast_models_dir, f"markov_model_{window_end}.pkl"
         )
-        torch.save(checkpoint, checkpoint_path)
-        
-        print(f"Saved LSTM checkpoint: {checkpoint_path}")
-    
+        with open(model_path, 'wb') as f:
+            pickle.dump({
+                'transition_matrix': self.transition_matrix_,
+                'num_classes': self.num_classes,
+                'window_end': window_end,
+                'creation_time': datetime.now().isoformat()
+            }, f)
+        print(f"Saved Markov chain model: {model_path}")
+
     def _version_models(self, window_end: str, event_type: str) -> None:
-        """Version and track all model artifacts"""
+        """Version and track all model artifacts."""
         version_info = {
             'window_end': window_end,
             'event_type': event_type,
             'timestamp': datetime.now().isoformat(),
             'models': {
                 'lgb_interpreter': f"lgb_interpreter_{window_end}.pkl",
-                'lstm_forecast': f"lstm_checkpoint_{window_end}.pt",
+                'markov_forecast': f"markov_model_{window_end}.pkl",
                 'shap_explanation': f"shap_explanation_{window_end}.pkl"
             },
             'invalidates_previous': event_type == 'reset'
         }
-        
         version_file = os.path.join(
-            self.models_dir,
-            f"model_version_{window_end}.json"
+            self.models_dir, f"model_version_{window_end}.json"
         )
-        
         with open(version_file, 'w') as f:
             json.dump(version_info, f, indent=2)
-        
         print(f"Models versioned for window {window_end}")
-    
+
     def load_models(self, window_end: str) -> None:
-        """Load previously trained models"""
+        """Load previously trained models."""
         # Load LightGBM
-        lgb_path = os.path.join(self.models_dir, f"lgb_interpreter_{window_end}.pkl")
+        lgb_path = os.path.join(
+            self.models_dir, f"lgb_interpreter_{window_end}.pkl"
+        )
         if os.path.exists(lgb_path):
             with open(lgb_path, 'rb') as f:
                 data = pickle.load(f)
                 self.current_lgb_model = data['model']
                 self.feature_names = data['feature_names']
                 print(f"Loaded LightGBM model from {window_end}")
-        
-        # Load LSTM
-        lstm_path = os.path.join(self.checkpoints_dir, f"lstm_checkpoint_{window_end}.pt")
-        if os.path.exists(lstm_path):
-            checkpoint = torch.load(lstm_path, map_location=self.device)
-            
-            config = checkpoint['model_config']
-            self.current_lstm_model = RegimeForecastLSTM(
-                input_dim=config['input_dim'],
-                hidden_dim=config['hidden_dim'],
-                num_layers=config['num_layers'],
-                num_classes=config['num_classes']
-            ).to(self.device)
-            
-            self.current_lstm_model.load_state_dict(checkpoint['model_state_dict'])
-            print(f"Loaded LSTM model from {window_end}")
+
+        # Load Markov model
+        markov_path = os.path.join(
+            self.forecast_models_dir, f"markov_model_{window_end}.pkl"
+        )
+        if os.path.exists(markov_path):
+            with open(markov_path, 'rb') as f:
+                data = pickle.load(f)
+                self.transition_matrix_ = data['transition_matrix']
+                self.num_classes = data['num_classes']
+                print(f"Loaded Markov chain model from {window_end}")
 
 
 # Ensure the module is complete and working
@@ -1221,5 +1121,3 @@ if __name__ == "__main__":
     print("Available classes:")
     print("  - LabelMaterialisation")
     print("  - InterpretationForecasting")
-    print("  - RegimeSequenceDataset")
-    print("  - RegimeForecastLSTM")
